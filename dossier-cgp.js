@@ -1854,6 +1854,14 @@ function tplSearch(v) {
 }
 
 function tplHome(v) {
+  var totalCats = v.poles.reduce(function (s, p) { return s + p.cats.length; }, 0) || 1;
+  var allocSegs = v.poles.map(function (p) {
+    var w = Math.max(6, Math.round(p.cats.length / totalCats * 100));
+    return '<span style="display:inline-block;height:100%;width:' + w + '%;background:' + poleAccent(p.label) + ';"></span>';
+  }).join('');
+  var allocLegend = v.poles.map(function (p) {
+    return '<div style="display:flex;align-items:center;gap:6px;min-width:0;"><span style="width:7px;height:7px;border-radius:50%;background:' + poleAccent(p.label) + ';flex-shrink:0;"></span><span style="font:400 11px \'Manrope\',sans-serif;color:var(--ink2);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(p.label) + '</span><span style="font:600 11px \'Manrope\',sans-serif;color:' + poleAccent(p.label) + ';flex-shrink:0;">' + p.pct + '%</span></div>';
+  }).join('');
   var weakRows = v.weakChips.map(function (w) {
     return '<button data-action="weakGo" data-pole="' + esc(w.label) + '" class="ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);">' +
       '<span style="flex:1;font:400 12.5px \'Manrope\',sans-serif;">' + esc(w.label) + '</span>' +
@@ -1865,6 +1873,9 @@ function tplHome(v) {
     '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.18em;color:var(--acc);">DOSSIER CGP</div>' +
     '<button data-action="goSearch" aria-label="Rechercher" style="background:none;border:none;color:var(--ink3);cursor:pointer;padding:4px;">' + ICON_SEARCH + '</button></div>' +
     '<div style="padding:22px 24px 0;"><div class="folio-num" style="font-size:38px;">' + esc(v.greeting) + '<br><span style="font-style:italic;color:var(--acc);">' + esc(v.userName) + '</span></div></div>' +
+    '<div style="margin:22px 24px 0;"><div class="folio-kicker">RÉPARTITION DU DOSSIER</div>' +
+    '<div style="margin-top:10px;height:10px;border-radius:5px;overflow:hidden;display:flex;background:var(--line);">' + allocSegs + '</div>' +
+    '<div style="margin-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:9px 16px;">' + allocLegend + '</div></div>' +
     (v.examDate ? '<div class="ledger-row" style="margin:18px 24px 0;padding-left:0;">' +
       '<span class="folio-num" style="font-size:22px;color:var(--due);flex-shrink:0;">' + (v.examDaysLeft > 0 ? 'J-' + v.examDaysLeft : (v.examDaysLeft === 0 ? 'J-0' : '—')) + '</span>' +
       '<span style="font:400 11.5px/1.4 \'Manrope\',sans-serif;color:var(--ink2);flex:1;">avant l\'examen · ' + v.examCoveragePct + '% du programme vu au moins une fois</span></div>' : '') +
