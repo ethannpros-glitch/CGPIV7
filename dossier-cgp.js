@@ -75,7 +75,7 @@ var EMOJI_TO_ICON = {
   '📄': 'scroll', '📜️': 'scroll', '🏘️': 'house', '🏛️': 'building', '🏨': 'building', '🏬': 'building', '🌊': 'trending-up',
   '🌱': 'flask', '🧾': 'flask', '🧩': 'target', '🧱': 'building'
 };
-function emo(ch, size, color, sw) { return icoSvg(EMOJI_TO_ICON[ch] || 'dot', size, color, sw); }
+function emo(ch, size, color, sw) { return icoSvg(ICON_PATHS[ch] ? ch : (EMOJI_TO_ICON[ch] || 'dot'), size, color, sw); }
 function getUserName() { return (store && store.name) || 'Camille'; }
 var today = function () { return Math.floor(Date.now() / 86400000); };
 
@@ -166,6 +166,31 @@ function normalizeHoleAnswer(s) {
   return String(s == null ? '' : s).toLowerCase()
     .normalize('NFD').replace(/[̀-ͯ]/g, '')
     .replace(/[€%\s]/g, '');
+}
+// ---- comparaison tolérante pour toute réponse libre courte notée par égalité
+// de chaîne (trous memviz, etc. — hors scoring par mots-clés des questions
+// "texte", qui a sa propre logique). Insensible à la casse, aux accents et
+// aux espaces superflus ; et si la réponse attendue est un nombre suivi d'une
+// unité ("8 ans", "10 %", "4600 €"), accepte aussi le nombre seul ("8").
+function looseAnswerKey(s) {
+  return String(s == null ? '' : s).trim().toLowerCase()
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/\s+/g, ' ');
+}
+function freeAnswerMatches(given, expected) {
+  var g = looseAnswerKey(given), e = looseAnswerKey(expected);
+  if (!g || !e) return false;
+  var tight = function (s) { return s.replace(/[€%\s]/g, ''); };
+  if (tight(g) === tight(e)) return true;
+  // "nombre + unité" attendu (ex: "8 ans") : on accepte le nombre seul (ex: "8")
+  var m = e.match(/^(-?\d+(?:[.,]\d+)?)\s*(\S.*)$/);
+  if (m) {
+    var num = m[1];
+    var altNum = num.indexOf(',') >= 0 ? num.replace(',', '.') : num.replace('.', ',');
+    var gTight = tight(g);
+    if (gTight === tight(num) || gTight === tight(altNum)) return true;
+  }
+  return false;
 }
 function memvizReset() {
   if (memvizTimer) { clearInterval(memvizTimer); memvizTimer = null; }
@@ -430,8 +455,15 @@ function seed() {
 
 function polePct(p) { var e = store.poles[p]; return e && e.n ? Math.round(100 * e.ok / e.n) : 0; }
 function masteryPct() {
+  // Moyenne des taux de réussite réels par pôle (pas la moyenne de valeurs
+  // déjà arrondies pôle par pôle, qui perd en précision et peut diverger
+  // sensiblement de la vraie proportion de bonnes réponses du dossier).
   var ps = poleNames(); if (!ps.length) return 0;
-  return Math.round(ps.reduce(function (a, p) { return a + polePct(p); }, 0) / ps.length);
+  var sum = ps.reduce(function (a, p) {
+    var e = store.poles[p];
+    return a + (e && e.n ? 100 * e.ok / e.n : 0);
+  }, 0);
+  return Math.round(sum / ps.length);
 }
 function dueKeys() { var t = today(); return Object.keys(store.srs).filter(function (k) { return store.srs[k].d <= t; }); }
 function boxCount(fn) { return Object.keys(store.srs).filter(function (k) { return fn(store.srs[k]); }).length; }
@@ -671,6 +703,16 @@ function fichePct(theoryId) {
   });
   return total ? Math.round(100 * seen / total) : 100;
 }
+// ---- niveau pédagogique d'une fiche : fondamentaux d'abord, puis
+// approfondissement, clairement groupés et labellisés plutôt que mêlés en
+// vrac (convention de nommage "_appro" + libellé "— approfondissement",
+// généralisée à toute fiche future suivant le même usage).
+function ficheLevel(key, title) {
+  var k = String(key || '').toLowerCase();
+  var t = String(title || '').toLowerCase();
+  if (/_appro(_|$)/.test(k) || /approfondissement/.test(t)) return 'appro';
+  return 'fond';
+}
 function startFicheQ(theoryId) {
   var quizIds = FICHE_QUIZ_MAP[theoryId] || [];
   var keys = [];
@@ -793,7 +835,7 @@ function nextQ() {
       save();
       state.screen = 'examResult'; state.confetti = pct >= (q.meta.seuil || 60);
     } else {
-      state.screen = 'done'; state.confetti = pct >= 70;
+      state.screen = 'done'; state.confetti = pct >= 70 || !!state.newStreakMilestone;
       if (q.meta.theoryId) {
         if (!store.ficheTested) store.ficheTested = {};
         store.ficheTested[q.meta.theoryId] = true;
@@ -850,12 +892,10 @@ function memvizValidate() {
   var holes = parseHoles(it.q.svg);
   var correctCount = 0;
   holes.forEach(function (h, i) {
-    var given = normalizeHoleAnswer(state.memvizAnswers[i]);
-    var expect = normalizeHoleAnswer(h.text);
-    if (given && expect && given === expect) correctCount++;
+    if (freeAnswerMatches(state.memvizAnswers[i], h.text)) correctCount++;
   });
   state.memvizResult = holes.map(function (h, i) {
-    return { n: h.n, text: h.text, given: state.memvizAnswers[i] || '', ok: normalizeHoleAnswer(state.memvizAnswers[i]) === normalizeHoleAnswer(h.text) };
+    return { n: h.n, text: h.text, given: state.memvizAnswers[i] || '', ok: freeAnswerMatches(state.memvizAnswers[i], h.text) };
   });
   var allOk = holes.length > 0 && correctCount === holes.length;
   grade(allOk);
@@ -1007,13 +1047,19 @@ function computeVals() {
   v.fiches = tKeys.map(function (k) {
     var t = Dd.THEORY[k];
     return {
-      key: k, title: t.title, icon: t.icon || '📘', pole: theoryPole[k] || '',
+      key: k, title: t.title, icon: t.icon || 'book', pole: theoryPole[k] || '',
+      level: ficheLevel(k, t.title),
       meta: ((t.sections || []).length) + ' SECTIONS · ' + Math.max(2, Math.round((t.sections || []).length * 1.2)) + ' MIN',
       progress: st.ready ? fichePct(k) : 0
     };
   });
   v.fichesByPole = pNames.map(function (p) {
-    return { label: p, fiches: v.fiches.filter(function (f) { return f.pole === p; }) };
+    var all = v.fiches.filter(function (f) { return f.pole === p; });
+    // Fondamentaux d'abord, puis approfondissement — regroupés et dans cet
+    // ordre pédagogique, plutôt que mêlés selon l'ordre brut des données.
+    var fond = all.filter(function (f) { return f.level !== 'appro'; });
+    var appro = all.filter(function (f) { return f.level === 'appro'; });
+    return { label: p, fiches: fond.concat(appro), fichesFond: fond, fichesAppro: appro };
   }).filter(function (g) { return g.fiches.length; });
   v.coursePoles = v.fichesByPole.map(function (g) {
     var avgPct = g.fiches.length ? pctOf(g.label) : 0;
@@ -1026,11 +1072,13 @@ function computeVals() {
   v.coursePoleGlyph = poleGlyph(st.coursePoleSel || '', 22);
   var selGroup = v.fichesByPole.find(function (g) { return g.label === st.coursePoleSel; });
   v.coursePoleFichesList = selGroup ? selGroup.fiches : [];
+  v.coursePoleFichesFond = selGroup ? selGroup.fichesFond : [];
+  v.coursePoleFichesAppro = selGroup ? selGroup.fichesAppro : [];
   v.coursePolePct = selGroup ? pctOf(selGroup.label) : 0;
   v.coursePoleReadCount = selGroup ? selGroup.fiches.filter(function (f) { return !!(S.fichesSeen && S.fichesSeen[f.key]); }).length : 0;
   var fi = Dd.THEORY ? Dd.THEORY[st.fiche] : null;
   v.ficheTitle = fi ? fi.title : '';
-  v.ficheIcon = fi ? (fi.icon || '📘') : '📘';
+  v.ficheIcon = fi ? (fi.icon || 'book') : 'book';
   v.ficheSource = fi ? (fi.source || '') : '';
   v.fichePole = theoryPole[st.fiche] || '';
   v.ficheAccent = poleAccent(v.fichePole);
@@ -1315,15 +1363,20 @@ function computeVals() {
       var cat = allCats().find(function (c) { return c.id === id; });
       var qs = bank(id), tot = qs.length, seen = 0;
       qs.forEach(function (q, i) { if (S.srs[id + '#' + i]) seen++; });
-      var pct = tot ? Math.round(100 * seen / tot) : 0;
-      tasks.push({ type: 'quiz', id: id, label: cat ? cat.label : id, pct: pct, count: tot, target: Math.min(tot, qpd), done: pct >= 100 });
+      var pctRaw = tot ? 100 * seen / tot : 0;
+      var pct = Math.round(pctRaw);
+      tasks.push({ type: 'quiz', id: id, label: cat ? cat.label : id, pct: pct, pctRaw: pctRaw, count: tot, target: Math.min(tot, qpd), done: pct >= 100 });
     });
     var doneCount = tasks.filter(function (t) { return t.done; }).length;
     var quizTasks = tasks.filter(function (t) { return t.type === 'quiz'; });
-    var quizAvg = quizTasks.length ? Math.round(quizTasks.reduce(function (a, t) { return a + t.pct; }, 0) / quizTasks.length) : 0;
+    // Moyenne calculée sur les taux réels (pctRaw), pas sur des pourcentages
+    // déjà arrondis tâche par tâche, pour ne pas perdre de précision avant
+    // le dernier arrondi (affiché).
+    var quizAvgRaw = quizTasks.length ? quizTasks.reduce(function (a, t) { return a + t.pctRaw; }, 0) / quizTasks.length : 0;
     var fichesCount = tasks.length - quizTasks.length;
     var fichesDone = doneCount - quizTasks.filter(function (t) { return t.done; }).length;
-    var pct = Math.min(100, w.consolidation ? quizAvg : Math.round((fichesCount ? fichesDone / fichesCount : 1) * 50 + quizAvg * 0.5));
+    var pctRaw = Math.min(100, w.consolidation ? quizAvgRaw : ((fichesCount ? fichesDone / fichesCount : 1) * 50 + quizAvgRaw * 0.5));
+    var pct = Math.round(pctRaw);
     var validated;
     if (w.n === 8) {
       var allPolesOk = poleNames().every(function (p) { return polePct(p) >= 70; });
@@ -1335,7 +1388,7 @@ function computeVals() {
     }
     return {
       originalN: w.n, title: w.title, accent: w.accent, poles: w.poles, consolidation: !!w.consolidation,
-      tasks: tasks, pct: pct, validation: w.validation, validated: validated, priority: isPriorityWeek
+      tasks: tasks, pct: pct, pctRaw: pctRaw, validation: w.validation, validated: validated, priority: isPriorityWeek
     };
   });
   var unlockedIdx = 0;
@@ -1354,12 +1407,15 @@ function computeVals() {
     }
     return {
       n: idx + 1, originalN: w.originalN, title: w.title, accent: w.accent, poles: w.poles, consolidation: w.consolidation,
-      tasks: w.tasks, pct: w.pct, validation: w.validation, validated: w.validated, priority: w.priority,
+      tasks: w.tasks, pct: w.pct, pctRaw: w.pctRaw, validation: w.validation, validated: w.validated, priority: w.priority,
       range: range, locked: locked, current: isActive, todayTask: todayTask,
       open: locked ? false : (state.parcoursOpenWeek != null ? state.parcoursOpenWeek === (idx + 1) : isActive)
     };
   });
-  v.parcoursOverallPct = Math.round(v.parcoursWeeks.reduce(function (a, w) { return a + w.pct; }, 0) / v.parcoursWeeks.length);
+  // Moyenne sur les valeurs réelles (pctRaw) de chaque semaine plutôt que sur
+  // leurs pourcentages déjà arrondis, pour éviter un double arrondi qui peut
+  // décaler sensiblement le pourcentage global affiché.
+  v.parcoursOverallPct = Math.round(v.parcoursWeeks.reduce(function (a, w) { return a + w.pctRaw; }, 0) / v.parcoursWeeks.length);
   v.parcoursOngoing = PROGRAM_ONGOING.map(function (id) {
     var cat = allCats().find(function (c) { return c.id === id; });
     return { id: id, label: cat ? cat.label : id };
@@ -1468,10 +1524,10 @@ function splitCalcExplain(explain, correct) {
 function exponentNote(text) {
   if (!text || text.indexOf('^') < 0) return '';
   var m = text.match(/\(?([\d][\d.,]*)\)?\^(\d+)/);
-  if (!m) return 'ℹ️ Le symbole ^ veut dire « élevé à la puissance » : le nombre est multiplié plusieurs fois par lui-même.';
+  if (!m) return 'Le symbole ^ veut dire « élevé à la puissance » : le nombre est multiplié plusieurs fois par lui-même.';
   var base = m[1], exp = +m[2];
   var mult = exp <= 4 ? new Array(exp).fill(base).join(' × ') : (base + ' multiplié par lui-même ' + exp + ' fois');
-  return 'ℹ️ ' + base + '^' + exp + ' veut dire « ' + base + ' élevé à la puissance ' + exp + ' » : ' + mult + '.';
+  return base + '^' + exp + ' veut dire « ' + base + ' élevé à la puissance ' + exp + ' » : ' + mult + '.';
 }
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -1493,7 +1549,7 @@ function tplOption(o) {
 }
 function tplVf(b) {
   var out = '', delay = (b.i * 0.06).toFixed(2) + 's';
-  var base = 'flex:1;border-radius:12px;padding:22px 0;text-align:center;font:700 18px \'Manrope\',sans-serif;display:flex;flex-direction:column;align-items:center;gap:8px;';
+  var base = 'flex:1;border-radius:12px;padding:22px 0;text-align:center;font:700 18px \'Hanken Grotesk\',sans-serif;display:flex;flex-direction:column;align-items:center;gap:8px;';
   if (b.pending) out += '<button data-action="answerVf" data-i="' + b.i + '" class="hv-b stagger" style="animation-delay:' + delay + ';' + base + 'background:none;border:1px solid var(--line);color:var(--ink);cursor:pointer;">' + esc(b.label) + '</button>';
   if (b.good) out += '<div style="' + base + 'border:1px solid var(--acc);background:rgba(0,224,143,.12);color:var(--ink);animation:kfPop .3s ease both;">' + icoSvg('check', 18, 'var(--acc)') + esc(b.label) + '</div>';
   if (b.bad) out += '<div class="shake" style="' + base + 'border:1px solid var(--bad);background:rgba(255,107,107,.1);color:var(--bad);">' + icoSvg('cross', 18, 'var(--bad)') + esc(b.label) + '</div>';
@@ -1503,13 +1559,13 @@ function tplVf(b) {
 }
 function tplCalc(v) {
   var keys = v.keys.map(function (k) {
-    return '<button data-action="calcKey" data-k="' + esc(k) + '" class="hv-a" style="background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px 0;font:500 17px \'Manrope\',sans-serif;color:var(--ink);cursor:pointer;">' + esc(k) + '</button>';
+    return '<button data-action="calcKey" data-k="' + esc(k) + '" class="hv-a" style="background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px 0;font:500 17px \'Hanken Grotesk\',sans-serif;color:var(--ink);cursor:pointer;">' + esc(k) + '</button>';
   }).join('');
   return '<div style="margin-top:24px;background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:16px;">' +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">VOTRE RÉPONSE</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">VOTRE RÉPONSE</div>' +
     '<div style="display:flex;align-items:baseline;gap:10px;margin-top:10px;border-bottom:2px solid var(--acc);padding-bottom:8px;">' +
-    '<div style="flex:1;font:500 30px \'Manrope\',sans-serif;letter-spacing:-.02em;">' + esc(v.calcDisplay) + '</div>' +
-    '<div style="font:500 15px \'Manrope\',sans-serif;color:var(--ink3);">' + esc(v.qUnit) + '</div></div>' +
+    '<div style="flex:1;font:500 30px \'Fraunces\',sans-serif;letter-spacing:-.02em;">' + esc(v.calcDisplay) + '</div>' +
+    '<div style="font:500 15px \'Hanken Grotesk\',sans-serif;color:var(--ink3);">' + esc(v.qUnit) + '</div></div>' +
     (v.calcOpen ? '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:16px;">' + keys + '</div>' : '') +
     '</div>';
 }
@@ -1517,19 +1573,19 @@ function tplTexte(v) {
   var out = '<div style="margin-top:16px;">';
   var placeholder = 'Tapez les mots-clés de votre réponse, séparés par des virgules (quelques mots par idée suffisent)…';
   if (v.texteOpen) {
-    out += '<textarea data-texte-input placeholder="' + placeholder + '" style="width:100%;box-sizing:border-box;min-height:110px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;font:400 13px/1.65 \'Manrope\',sans-serif;color:var(--ink);resize:none;">' + esc(v.texteVal) + '</textarea>' +
-      '<div style="font:400 11px \'Manrope\',sans-serif;color:var(--ink3);margin-top:8px;">Validé automatiquement : pas besoin de phrases, les mots-clés attendus suffisent.</div>';
+    out += '<textarea data-texte-input placeholder="' + placeholder + '" style="width:100%;box-sizing:border-box;min-height:110px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;font:400 13px/1.65 \'Hanken Grotesk\',sans-serif;color:var(--ink);resize:none;">' + esc(v.texteVal) + '</textarea>' +
+      '<div style="font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:8px;">Validé automatiquement : pas besoin de phrases, les mots-clés attendus suffisent.</div>';
   }
   if (v.texteDone) {
-    out += '<div style="background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;font:400 12.5px/1.7 \'Manrope\',sans-serif;color:var(--ink2);">' + (v.texteVal ? esc(v.texteVal) : '<i>(réponse vide)</i>') + '</div>';
+    out += '<div style="background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;font:400 12.5px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + (v.texteVal ? esc(v.texteVal) : '<i>(réponse vide)</i>') + '</div>';
     if (v.openPoints) {
-      out += '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin:18px 0 8px;">MOTS-CLÉS ATTENDUS</div>' +
+      out += '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin:18px 0 8px;">MOTS-CLÉS ATTENDUS</div>' +
         '<div style="display:flex;flex-direction:column;gap:6px;">' + v.openPoints.map(function (p) {
-          return '<div style="display:flex;gap:9px;align-items:flex-start;font:400 12.5px/1.5 \'Manrope\',sans-serif;color:' + (p.got ? 'var(--ink)' : 'var(--ink3)') + ';"><span style="color:' + (p.got ? 'var(--acc)' : 'var(--dim)') + ';flex-shrink:0;">' + (p.got ? icoSvg('check', 12) : icoSvg('ring', 12)) + '</span><span>' + esc(p.k) + '</span></div>';
+          return '<div style="display:flex;gap:9px;align-items:flex-start;font:400 12.5px/1.5 \'Hanken Grotesk\',sans-serif;color:' + (p.got ? 'var(--ink)' : 'var(--ink3)') + ';"><span style="color:' + (p.got ? 'var(--acc)' : 'var(--dim)') + ';flex-shrink:0;">' + (p.got ? icoSvg('check', 12) : icoSvg('ring', 12)) + '</span><span>' + esc(p.k) + '</span></div>';
         }).join('') + '</div>';
     }
-    out += '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--acc);margin:18px 0 8px;">RÉPONSE MODÈLE</div>' +
-      '<div style="font:400 13px/1.75 \'Manrope\',sans-serif;color:var(--ink);">' + esc(v.qModele) + '</div>';
+    out += '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--acc);margin:18px 0 8px;">RÉPONSE MODÈLE</div>' +
+      '<div style="font:400 13px/1.75 \'Hanken Grotesk\',sans-serif;color:var(--ink);">' + esc(v.qModele) + '</div>';
   }
   out += '</div>';
   return out;
@@ -1538,18 +1594,18 @@ function tplTexte(v) {
 function tplOrder(v) {
   var items = v.orderItems.map(function (it) {
     return '<div data-order-row data-idx="' + it.idx + '" style="display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 13px;">' +
-      '<span style="flex-shrink:0;width:24px;height:24px;border-radius:50%;background:var(--panel2);display:flex;align-items:center;justify-content:center;font:600 12px \'Manrope\',sans-serif;color:var(--ink2);">' + (it.pos + 1) + '</span>' +
-      '<span style="flex:1;font:400 12.5px/1.4 \'Manrope\',sans-serif;">' + esc(it.text) + '</span>' +
+      '<span style="flex-shrink:0;width:24px;height:24px;border-radius:50%;background:var(--panel2);display:flex;align-items:center;justify-content:center;font:600 12px \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + (it.pos + 1) + '</span>' +
+      '<span style="flex:1;font:400 12.5px/1.4 \'Hanken Grotesk\',sans-serif;">' + esc(it.text) + '</span>' +
       (v.showValidate ? '<span style="display:flex;flex-direction:column;gap:5px;flex-shrink:0;">' +
         '<button data-action="orderUp" data-pos="' + it.pos + '"' + (it.isFirst ? ' disabled' : '') + ' aria-label="Monter" style="width:34px;height:26px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--ink);cursor:pointer;font-size:13px;display:flex;align-items:center;justify-content:center;' + (it.isFirst ? 'opacity:.3;' : '') + '">▲</button>' +
         '<button data-action="orderDown" data-pos="' + it.pos + '"' + (it.isLast ? ' disabled' : '') + ' aria-label="Descendre" style="width:34px;height:26px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--ink);cursor:pointer;font-size:13px;display:flex;align-items:center;justify-content:center;' + (it.isLast ? 'opacity:.3;' : '') + '">▼</button></span>' : '') +
       '</div>';
   }).join('');
-  var out = '<div style="margin-top:14px;font:400 12px/1.5 \'Manrope\',sans-serif;color:var(--ink2);">' + esc(v.orderConsigne) + '</div>' +
+  var out = '<div style="margin-top:14px;font:400 12px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + esc(v.orderConsigne) + '</div>' +
     '<div style="display:flex;flex-direction:column;gap:8px;margin-top:14px;">' + items + '</div>';
   if (!v.showValidate && v.orderCorrectList && v.orderCorrectList.length) {
-    out += '<div style="margin-top:16px;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">ORDRE ATTENDU</div>' +
-      '<ol style="margin:8px 0 0;padding-left:20px;font:400 12.5px/1.7 \'Manrope\',sans-serif;color:var(--ink2);">' + v.orderCorrectList.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ol></div>';
+    out += '<div style="margin-top:16px;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">ORDRE ATTENDU</div>' +
+      '<ol style="margin:8px 0 0;padding-left:20px;font:400 12.5px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + v.orderCorrectList.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ol></div>';
   }
   return out;
 }
@@ -1558,8 +1614,8 @@ function tplMemviz(v) {
   if (v.memvizPhase === 'announce') {
     return '<div style="margin-top:24px;padding:24px;background:var(--panel);border:1px solid var(--line);border-radius:18px;text-align:center;">' +
       '<div style="color:var(--info);display:flex;justify-content:center;">' + icoSvg('brain', 30) + '</div>' +
-      '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.14em;color:var(--info);margin-top:12px;">QUESTION DE MÉMORISATION</div>' +
-      '<div style="font:400 13px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:10px;">Le visuel va s\'afficher ' + v.memvizNextTime + ' secondes. Mémorise bien les éléments en surbrillance : ils seront ensuite masqués et à retrouver.</div>' +
+      '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.14em;color:var(--info);margin-top:12px;">QUESTION DE MÉMORISATION</div>' +
+      '<div style="font:400 13px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:10px;">Le visuel va s\'afficher ' + v.memvizNextTime + ' secondes. Mémorise bien les éléments en surbrillance : ils seront ensuite masqués et à retrouver.</div>' +
       '<button data-action="memvizStart" class="btn-cta-sm" style="margin-top:16px;">Je suis prêt·e, afficher</button>' +
       '</div>';
   }
@@ -1567,9 +1623,9 @@ function tplMemviz(v) {
     var pct = Math.max(0, Math.min(100, v.memvizTimeLeft / v.memvizTimeTotal * 100));
     return '<div style="margin-top:16px;display:flex;align-items:center;gap:12px;">' +
       '<div style="flex:1;height:4px;border-radius:3px;background:var(--line);overflow:hidden;"><div style="height:4px;width:' + pct + '%;background:' + (v.memvizTimeLeft <= 3 ? 'var(--bad)' : 'var(--due)') + ';transition:width 1s linear;"></div></div>' +
-      '<div style="font:600 13px \'Manrope\',sans-serif;color:' + (v.memvizTimeLeft <= 3 ? 'var(--bad)' : 'var(--due)') + ';flex-shrink:0;">' + v.memvizTimeLeft + ' s</div></div>' +
+      '<div style="font:600 13px \'Hanken Grotesk\',sans-serif;color:' + (v.memvizTimeLeft <= 3 ? 'var(--bad)' : 'var(--due)') + ';flex-shrink:0;">' + v.memvizTimeLeft + ' s</div></div>' +
       '<div style="margin-top:14px;border-radius:16px;overflow:hidden;background:#f5efe1;">' + v.memvizFullSvg + '</div>' +
-      '<div style="text-align:center;margin-top:14px;"><button data-action="memvizSkipToRecall" style="background:none;border:none;color:var(--ink3);font:400 11.5px \'Manrope\',sans-serif;cursor:pointer;text-decoration:underline;">J\'ai fini de mémoriser →</button></div>';
+      '<div style="text-align:center;margin-top:14px;"><button data-action="memvizSkipToRecall" style="background:none;border:none;color:var(--ink3);font:400 11.5px \'Hanken Grotesk\',sans-serif;cursor:pointer;text-decoration:underline;">J\'ai fini de mémoriser →</button></div>';
   }
   var svg = v.memvizResult ? v.memvizFullSvg : v.memvizBlankSvg;
   var out = '<div style="margin-top:14px;border-radius:16px;overflow:hidden;background:#f5efe1;">' + svg + '</div>';
@@ -1578,13 +1634,13 @@ function tplMemviz(v) {
       var col = r.ok ? 'var(--acc2)' : 'var(--bad)';
       return '<div style="display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;">' +
         '<span style="flex-shrink:0;width:20px;height:20px;border-radius:50%;background:' + hexA(col, 0.18) + ';border:1px solid ' + hexA(col, 0.4) + ';display:flex;align-items:center;justify-content:center;color:' + col + ';">' + icoSvg(r.ok ? 'check' : 'cross', 11) + '</span>' +
-        '<span style="flex:1;font:400 12px/1.5 \'Manrope\',sans-serif;color:var(--ink2);">' + (r.given ? 'Votre réponse : <b style="color:var(--ink);">' + esc(r.given) + '</b>' : '<i style="color:var(--dim);">Pas de réponse</i>') + (!r.ok ? ' — Bonne réponse : <b style="color:' + col + ';">' + esc(r.text) + '</b>' : '') + '</span>' +
+        '<span style="flex:1;font:400 12px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + (r.given ? 'Votre réponse : <b style="color:var(--ink);">' + esc(r.given) + '</b>' : '<i style="color:var(--dim);">Pas de réponse</i>') + (!r.ok ? ' — Bonne réponse : <b style="color:' + col + ';">' + esc(r.text) + '</b>' : '') + '</span>' +
         '</div>';
     }).join('') + '</div>';
   } else {
     out += '<div style="display:flex;flex-direction:column;gap:10px;margin-top:14px;">' + v.memvizInputs.map(function (inp) {
-      return '<div><label style="display:block;font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-bottom:5px;">ÉLÉMENT MASQUÉ ' + inp.n + '</label>' +
-        '<input data-memviz-input data-i="' + inp.i + '" value="' + esc(inp.value) + '" placeholder="Votre réponse" style="width:100%;box-sizing:border-box;font:500 14px \'Manrope\',sans-serif;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;color:var(--ink);outline:none;" /></div>';
+      return '<div><label style="display:block;font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-bottom:5px;">ÉLÉMENT MASQUÉ ' + inp.n + '</label>' +
+        '<input data-memviz-input data-i="' + inp.i + '" value="' + esc(inp.value) + '" placeholder="Votre réponse" style="width:100%;box-sizing:border-box;font:500 14px \'Hanken Grotesk\',sans-serif;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;color:var(--ink);outline:none;" /></div>';
     }).join('') + '</div>';
   }
   return out;
@@ -1623,7 +1679,7 @@ function illuOnboarding() {
     '<circle cx="95" cy="98" r="3.4" fill="#0B0E14" stroke="#00E08F" stroke-width="2"/>' +
     '<circle cx="165" cy="42" r="3.4" fill="#0B0E14" stroke="#00E08F" stroke-width="2"/>' +
     '<circle cx="260" cy="24" r="4.2" fill="#00E08F"/>' +
-    '<g transform="translate(205,8)"><rect x="0" y="0" width="46" height="20" rx="10" fill="rgba(0,224,143,.14)"/><path d="M9 14 L9 7 M6 10 L9 7 L12 10" stroke="#00E08F" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><text x="34" y="14" text-anchor="middle" font-family="Manrope,sans-serif" font-weight="700" font-size="10" fill="#00E08F">+24%</text></g>' +
+    '<g transform="translate(205,8)"><rect x="0" y="0" width="46" height="20" rx="10" fill="rgba(0,224,143,.14)"/><path d="M9 14 L9 7 M6 10 L9 7 L12 10" stroke="#00E08F" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><text x="34" y="14" text-anchor="middle" font-family="Hanken Grotesk,sans-serif" font-weight="700" font-size="10" fill="#00E08F">+24%</text></g>' +
     '</svg>';
 }
 function illuEmpty(label) {
@@ -1650,36 +1706,36 @@ function illuSuccess() {
 function tplOnb(v) {
   var out = '<div style="flex:1;display:flex;flex-direction:column;padding:60px 26px 40px;overflow:auto;position:relative;">' +
     '<div style="display:flex;align-items:baseline;justify-content:space-between;border-bottom:1px solid var(--rule);padding-bottom:12px;">' +
-    '<span style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.16em;color:var(--acc);">DOSSIER N° CGP·26</span>' +
-    '<span style="font:500 10px \'Manrope\',sans-serif;letter-spacing:.1em;color:var(--ink3);">' + esc(v.onbStepLabel) + '</span></div>';
+    '<span style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.16em;color:var(--acc);">DOSSIER N° CGP·26</span>' +
+    '<span style="font:500 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.1em;color:var(--ink3);">' + esc(v.onbStepLabel) + '</span></div>';
   if (v.onbName) {
     out += '<div class="folio-num" style="font-size:40px;margin-top:26px;">Comment doit-on<br><span style="font-style:italic;color:var(--acc);">vous appeler</span> ?</div>' +
-      '<div style="font:400 13.5px/1.7 \'Manrope\',sans-serif;color:var(--ink2);margin-top:18px;">Pour personnaliser vos rappels, votre tableau de bord et vos statistiques.</div>' +
-      '<input data-name-input value="' + esc(v.nameInput || '') + '" placeholder="Votre prénom" maxlength="24" style="margin-top:24px;background:var(--panel);border:1px solid var(--line);border-bottom:2px solid var(--acc);border-radius:4px;padding:17px 18px;font:500 16px \'Manrope\',sans-serif;color:var(--ink);outline:none;" />' +
+      '<div style="font:400 13.5px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:18px;">Pour personnaliser vos rappels, votre tableau de bord et vos statistiques.</div>' +
+      '<input data-name-input value="' + esc(v.nameInput || '') + '" placeholder="Votre prénom" maxlength="24" style="margin-top:24px;background:var(--panel);border:1px solid var(--line);border-bottom:2px solid var(--acc);border-radius:4px;padding:17px 18px;font:500 16px \'Hanken Grotesk\',sans-serif;color:var(--ink);outline:none;" />' +
       '<div style="margin-top:auto;display:flex;flex-direction:column;gap:10px;">' +
       '<button data-action="onbNameNext" class="btn-cta">Continuer</button>' +
-      '<button data-action="onbNameSkip" style="background:none;border:none;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink3);cursor:pointer;">Passer</button></div>';
+      '<button data-action="onbNameSkip" style="background:none;border:none;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);cursor:pointer;">Passer</button></div>';
   }
   if (v.onb0) {
     out += '<div style="margin-top:10px;">' + illuOnboarding() + '</div>' +
       '<div class="folio-num" style="font-size:40px;margin-top:22px;">Préparez la <span style="color:var(--acc);">certification</span><br>en dix minutes par jour.</div>' +
-      '<div style="font:400 13.5px/1.7 \'Manrope\',sans-serif;color:var(--ink2);margin-top:18px;">' + v.totalQ + ' questions, ' + v.ficheCount + ' fiches, ' + v.poleChips.length + ' pôles. L\'application choisit à votre place ce qu\'il faut revoir.</div>' +
+      '<div style="font:400 13.5px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:18px;">' + v.totalQ + ' questions, ' + v.ficheCount + ' fiches, ' + v.poleChips.length + ' pôles. L\'application choisit à votre place ce qu\'il faut revoir.</div>' +
       '<div style="margin-top:auto;display:flex;flex-direction:column;gap:10px;">' +
       '<button data-action="onbNext" class="btn-cta">Commencer</button>' +
-      '<button data-action="goHome" style="background:none;border:none;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink3);cursor:pointer;">Passer</button></div>';
+      '<button data-action="goHome" style="background:none;border:none;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);cursor:pointer;">Passer</button></div>';
   }
   if (v.onb1) {
     var lvs = v.levels.map(function (lv, i) {
       return '<button data-action="pickLevel" data-idx="' + i + '" class="hv-a ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);">' +
         '<span class="folio-num" style="font-size:24px;width:30px;flex-shrink:0;color:' + (lv.on ? 'var(--acc)' : 'var(--dim)') + ';">' + lv.n + '</span>' +
-        '<span style="flex:1;"><span style="display:block;font:500 14px \'Manrope\',sans-serif;">' + esc(lv.title) + '</span><span style="display:block;font:400 11.5px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(lv.sub) + '</span></span>' +
+        '<span style="flex:1;"><span style="display:block;font:500 14px \'Hanken Grotesk\',sans-serif;">' + esc(lv.title) + '</span><span style="display:block;font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(lv.sub) + '</span></span>' +
         (lv.on ? '<span class="seal seal-sm" style="width:26px;height:26px;flex-shrink:0;"><span class="seal-glyph">' + icoSvg('check', 13) + '</span></span>' : '') + '</button>';
     }).join('');
     out += '<div class="folio-num" style="font-size:32px;margin-top:26px;">Où en êtes-vous ?</div>' +
       '<div class="ledger" style="margin-top:22px;">' + lvs + '</div>' +
-      '<div style="margin-top:24px;"><label style="display:block;font:500 11px \'Manrope\',sans-serif;letter-spacing:.08em;color:var(--ink3);margin-bottom:8px;">DATE D\'EXAMEN (FACULTATIF)</label>' +
-      '<input type="date" data-exam-date-input value="' + esc(v.examDate || '') + '" style="width:100%;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:15px 16px;font:500 14px \'Manrope\',sans-serif;color:var(--ink);outline:none;" />' +
-      '<div style="font:400 11px \'Manrope\',sans-serif;color:var(--ink3);margin-top:8px;">Pour suivre un compte à rebours et adapter le rythme. Modifiable à tout moment dans Paramètres.</div></div>' +
+      '<div style="margin-top:24px;"><label style="display:block;font:500 11px \'Hanken Grotesk\',sans-serif;letter-spacing:.08em;color:var(--ink3);margin-bottom:8px;">DATE D\'EXAMEN (FACULTATIF)</label>' +
+      '<input type="date" data-exam-date-input value="' + esc(v.examDate || '') + '" style="width:100%;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:15px 16px;font:500 14px \'Hanken Grotesk\',sans-serif;color:var(--ink);outline:none;" />' +
+      '<div style="font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:8px;">Pour suivre un compte à rebours et adapter le rythme. Modifiable à tout moment dans Paramètres.</div></div>' +
       '<div style="margin-top:auto;padding-top:22px;"><button data-action="onbNext" class="btn-cta" style="width:100%;">Continuer</button></div>';
   }
   if (v.onb2) {
@@ -1692,10 +1748,10 @@ function tplOnb(v) {
     var featRows = feats.map(function (f) {
       return '<div class="ledger-row">' +
         '<span class="pos-ico tinted" style="color:var(--acc);">' + icoSvg(f.icon, 17) + '</span>' +
-        '<span style="flex:1;min-width:0;"><span style="display:block;font:500 13.5px \'Manrope\',sans-serif;">' + esc(f.title) + '</span><span style="display:block;font:400 11.5px/1.4 \'Manrope\',sans-serif;color:var(--ink2);margin-top:2px;">' + esc(f.sub) + '</span></span></div>';
+        '<span style="flex:1;min-width:0;"><span style="display:block;font:500 13.5px \'Hanken Grotesk\',sans-serif;">' + esc(f.title) + '</span><span style="display:block;font:400 11.5px/1.4 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:2px;">' + esc(f.sub) + '</span></span></div>';
     }).join('');
     out += '<div class="folio-num" style="font-size:32px;margin-top:26px;">Un tour rapide de l\'application.</div>' +
-      '<div style="font:400 13.5px/1.7 \'Manrope\',sans-serif;color:var(--ink2);margin-top:16px;">' + v.totalQ + ' questions vérifiées, ' + v.ficheCount + ' fiches de cours, ' + v.poleChips.length + ' pôles. Voici l\'essentiel :</div>' +
+      '<div style="font:400 13.5px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:16px;">' + v.totalQ + ' questions vérifiées, ' + v.ficheCount + ' fiches de cours, ' + v.poleChips.length + ' pôles. Voici l\'essentiel :</div>' +
       '<div class="ledger" style="margin:20px 0 0;">' + featRows + '</div>' +
       '<div style="margin-top:auto;padding-top:24px;"><button data-action="goHome" class="btn-cta" style="width:100%;">C\'est parti</button></div>';
   }
@@ -1704,15 +1760,15 @@ function tplOnb(v) {
 }
 
 function parcoursChip(action, v, label, selected) {
-  return '<button data-action="' + action + '" data-v="' + v + '" style="flex:1;border:1px solid ' + (selected ? 'var(--acc)' : 'var(--line)') + ';background:' + (selected ? 'var(--acc)' : 'none') + ';color:' + (selected ? 'var(--on)' : 'var(--ink)') + ';border-radius:12px;padding:10px 6px;font:600 12px \'Manrope\',sans-serif;cursor:pointer;text-align:center;">' + label + '</button>';
+  return '<button data-action="' + action + '" data-v="' + v + '" style="flex:1;border:1px solid ' + (selected ? 'var(--acc)' : 'var(--line)') + ';background:' + (selected ? 'var(--acc)' : 'none') + ';color:' + (selected ? 'var(--on)' : 'var(--ink)') + ';border-radius:12px;padding:10px 6px;font:600 12px \'Hanken Grotesk\',sans-serif;cursor:pointer;text-align:center;">' + label + '</button>';
 }
 function parcoursTaskRow(t, isToday, acc, locked) {
   if (locked) {
     var subL = t.type === 'quiz' ? (t.count + ' questions') : 'Fiche de cours';
     return '<div style="width:100%;text-align:left;background:none;border:1px solid transparent;border-radius:12px;padding:9px 10px;display:flex;align-items:center;gap:11px;color:var(--ink3);margin-top:4px;box-sizing:border-box;opacity:.5;">' +
       '<span style="flex-shrink:0;width:22px;height:22px;border-radius:50%;background:var(--panel2);display:flex;align-items:center;justify-content:center;color:var(--ink3);opacity:.5;">' + icoSvg('lock', 12) + '</span>' +
-      '<span style="flex:1;min-width:0;"><span style="display:block;font:500 12.5px \'Manrope\',sans-serif;">' + esc(t.type === 'quiz' ? t.label : t.title) + '</span>' +
-      '<span style="display:block;font:400 10.5px \'Manrope\',sans-serif;color:var(--ink3);margin-top:2px;">' + subL + '</span></span></div>';
+      '<span style="flex:1;min-width:0;"><span style="display:block;font:500 12.5px \'Hanken Grotesk\',sans-serif;">' + esc(t.type === 'quiz' ? t.label : t.title) + '</span>' +
+      '<span style="display:block;font:400 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:2px;">' + subL + '</span></span></div>';
   }
   var icon = t.done ? icoSvg('check', 12) : (isToday ? '<svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4l15 8-15 8z"/></svg>' : '');
   var iconBg = t.done ? acc : (isToday ? acc : 'var(--panel2)');
@@ -1721,8 +1777,8 @@ function parcoursTaskRow(t, isToday, acc, locked) {
   var action = t.type === 'fiche' ? 'data-action="ficheGo" data-fiche="' + esc(t.id) + '"' : 'data-action="parcoursStartQuiz" data-sub="' + esc(t.id) + '" data-n="' + t.target + '"';
   return '<button ' + action + ' class="hv-a" style="width:100%;text-align:left;background:' + (isToday ? hexA(acc, 0.14) : 'none') + ';border:1px solid ' + (isToday ? hexA(acc, 0.35) : 'transparent') + ';border-radius:12px;padding:9px 10px;display:flex;align-items:center;gap:11px;cursor:pointer;color:var(--ink);margin-top:4px;box-sizing:border-box;">' +
     '<span style="flex-shrink:0;width:22px;height:22px;border-radius:50%;background:' + iconBg + ';display:flex;align-items:center;justify-content:center;color:' + iconColor + ';">' + icon + '</span>' +
-    '<span style="flex:1;min-width:0;"><span style="display:block;font:500 12.5px \'Manrope\',sans-serif;' + (t.done ? 'color:var(--ink2);' : '') + '">' + esc(t.type === 'quiz' ? t.label : t.title) + '</span>' +
-    '<span style="display:block;font:400 10.5px \'Manrope\',sans-serif;color:var(--ink3);margin-top:2px;">' + sub + '</span></span></button>';
+    '<span style="flex:1;min-width:0;"><span style="display:block;font:500 12.5px \'Hanken Grotesk\',sans-serif;' + (t.done ? 'color:var(--ink2);' : '') + '">' + esc(t.type === 'quiz' ? t.label : t.title) + '</span>' +
+    '<span style="display:block;font:400 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:2px;">' + sub + '</span></span></button>';
 }
 function tplParcours(v) {
   if (!v.parcoursStarted) {
@@ -1734,22 +1790,22 @@ function tplParcours(v) {
     var objLabel = objLabelMap[v.parcoursSetupObjective] || 'ton rythme';
     var poleChips = v.poleOptions.map(function (p) {
       var sel = v.parcoursSetupPriority.indexOf(p) >= 0;
-      return '<button data-action="parcoursTogglePriority" data-pole="' + esc(p) + '" style="width:100%;box-sizing:border-box;border:1px solid ' + (sel ? poleAccent(p) : 'var(--line)') + ';background:' + (sel ? hexA(poleAccent(p), 0.16) : 'var(--panel)') + ';color:' + (sel ? 'var(--ink)' : 'var(--ink2)') + ';border-radius:12px;padding:10px 12px;font:500 11.5px \'Manrope\',sans-serif;cursor:pointer;text-align:left;display:flex;align-items:center;gap:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' +
+      return '<button data-action="parcoursTogglePriority" data-pole="' + esc(p) + '" style="width:100%;box-sizing:border-box;border:1px solid ' + (sel ? poleAccent(p) : 'var(--line)') + ';background:' + (sel ? hexA(poleAccent(p), 0.16) : 'var(--panel)') + ';color:' + (sel ? 'var(--ink)' : 'var(--ink2)') + ';border-radius:12px;padding:10px 12px;font:500 11.5px \'Hanken Grotesk\',sans-serif;cursor:pointer;text-align:left;display:flex;align-items:center;gap:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' +
         '<span style="flex-shrink:0;">' + poleGlyph(p) + '</span><span style="overflow:hidden;text-overflow:ellipsis;">' + esc(p) + '</span></button>';
     }).join('');
     return '<div style="flex:1;overflow:auto;min-height:0;">' +
       '<div style="padding:58px 24px 0;"><button data-action="goBack" class="btn-back hv-a"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
       '<div class="folio-kicker" style="margin-top:16px;">MON PARCOURS</div>' +
       '<div class="folio-num" style="font-size:30px;margin-top:14px;">Prêt en <span style="font-style:italic;color:var(--acc);">' + esc(objLabel) + '</span>, à ta façon.</div>' +
-      '<div style="font:400 13.5px/1.7 \'Manrope\',sans-serif;color:var(--ink2);margin-top:14px;">Un programme construit sur les ' + v.ficheCount + ' fiches et ' + v.totalQ + ' questions de l\'app, réparti en 9 étapes. Chaque jour, une seule chose à faire. Chaque étape se débloque quand la précédente est validée — pas d\'avance sans avoir vraiment travaillé le sujet. Choisis ci-dessous le rythme et la durée qui te conviennent.</div></div>' +
-      '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">COMBIEN DE TEMPS PAR JOUR ?</div>' +
+      '<div style="font:400 13.5px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:14px;">Un programme construit sur les ' + v.ficheCount + ' fiches et ' + v.totalQ + ' questions de l\'app, réparti en 9 étapes. Chaque jour, une seule chose à faire. Chaque étape se débloque quand la précédente est validée — pas d\'avance sans avoir vraiment travaillé le sujet. Choisis ci-dessous le rythme et la durée qui te conviennent.</div></div>' +
+      '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">COMBIEN DE TEMPS PAR JOUR ?</div>' +
       '<div style="display:flex;gap:8px;margin-top:10px;">' + mChip(15) + mChip(30) + mChip(45) + mChip(60) + '</div></div>' +
-      '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">TON OBJECTIF</div>' +
+      '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">TON OBJECTIF</div>' +
       '<div style="display:flex;gap:8px;margin-top:10px;">' + oChip(30, '1 mois') + oChip(60, '2 mois') + oChip(90, '3 mois') + oChip(63, 'À mon rythme') + '</div></div>' +
-      '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">THÉMATIQUES PRIORITAIRES <span style="color:var(--ink3);text-transform:none;letter-spacing:0;">(jusqu\'à 3, optionnel)</span></div>' +
-      '<div style="font:400 11.5px/1.6 \'Manrope\',sans-serif;color:var(--ink3);margin-top:6px;">Les semaines liées à ces thèmes passent en premier et reçoivent 50% de questions en plus par jour.</div>' +
+      '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">THÉMATIQUES PRIORITAIRES <span style="color:var(--ink3);text-transform:none;letter-spacing:0;">(jusqu\'à 3, optionnel)</span></div>' +
+      '<div style="font:400 11.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:6px;">Les semaines liées à ces thèmes passent en premier et reçoivent 50% de questions en plus par jour.</div>' +
       '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;">' + poleChips + '</div></div>' +
-      '<div style="margin:24px 24px 0;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;font:400 12px/1.7 \'Manrope\',sans-serif;color:var(--ink2);">≈ <b style="color:var(--ink);">' + previewQpd + ' questions/jour</b> et des semaines d\'environ <b style="color:var(--ink);">' + previewWeekLen + ' jours</b>, soit <b style="color:var(--ink);">' + (previewWeekLen * 9) + ' jours au total</b> pour les 9 étapes.</div>' +
+      '<div style="margin:24px 24px 0;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;font:400 12px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">≈ <b style="color:var(--ink);">' + previewQpd + ' questions/jour</b> et des semaines d\'environ <b style="color:var(--ink);">' + previewWeekLen + ' jours</b>, soit <b style="color:var(--ink);">' + (previewWeekLen * 9) + ' jours au total</b> pour les 9 étapes.</div>' +
       '<div style="margin:24px 24px 0;"><button data-action="startParcours" class="btn-cta" style="width:100%;">Commencer mon parcours</button></div>' +
       '<div style="height:26px;"></div></div>';
   }
@@ -1758,19 +1814,19 @@ function tplParcours(v) {
     if (w.locked) {
       return '<div style="margin-top:12px;border:1px solid var(--line);border-radius:16px;padding:15px 16px;background:var(--panel);opacity:.55;display:flex;align-items:center;gap:12px;">' +
         '<span style="flex-shrink:0;width:38px;height:38px;border-radius:50%;background:var(--panel2);display:flex;align-items:center;justify-content:center;color:var(--ink3);opacity:.5;">' + icoSvg('lock', 17) + '</span>' +
-        '<span style="flex:1;min-width:0;"><span style="display:block;font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--ink3);">SEMAINE ' + w.n + ' · VERROUILLÉE' + (w.priority ? ' · priorisée' : '') + '</span>' +
-        '<span style="display:block;font:500 13.5px \'Manrope\',sans-serif;margin-top:4px;color:var(--ink2);">' + esc(w.title) + '</span></span></div>';
+        '<span style="flex:1;min-width:0;"><span style="display:block;font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--ink3);">SEMAINE ' + w.n + ' · VERROUILLÉE' + (w.priority ? ' · priorisée' : '') + '</span>' +
+        '<span style="display:block;font:500 13.5px \'Hanken Grotesk\',sans-serif;margin-top:4px;color:var(--ink2);">' + esc(w.title) + '</span></span></div>';
     }
     var statusTag = w.validated ? ' · validée' : (w.current ? ' · en cours' : '');
     var body;
     if (w.consolidation) {
       body = '<div style="display:flex;flex-direction:column;gap:9px;">' +
-        '<button data-action="examGo" data-key="facile" data-label="Niveau 1 · Fondamentaux" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink);cursor:pointer;">Examen blanc · Niveau 1 Fondamentaux</button>' +
-        '<button data-action="examGo" data-key="avance" data-label="Niveau 2 · Avancé" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink);cursor:pointer;">Examen blanc · Niveau 2 Avancé</button>' +
-        '<button data-action="examGo" data-key="technique" data-label="Niveau 3 · Technique" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink);cursor:pointer;">Examen blanc · Niveau 3 Technique</button>' +
-        '<button data-action="examGo" data-key="niveau_general" data-label="Mise à niveau générale" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink);cursor:pointer;">Mise à niveau générale</button>' +
-        '<button data-action="goTab" data-k="progress" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink);cursor:pointer;">Voir Stats — repérer les pôles faibles</button>' +
-        '<button data-action="startSrs" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink);cursor:pointer;">Réviser — vider les questions à revoir</button></div>';
+        '<button data-action="examGo" data-key="facile" data-label="Niveau 1 · Fondamentaux" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink);cursor:pointer;">Examen blanc · Niveau 1 Fondamentaux</button>' +
+        '<button data-action="examGo" data-key="avance" data-label="Niveau 2 · Avancé" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink);cursor:pointer;">Examen blanc · Niveau 2 Avancé</button>' +
+        '<button data-action="examGo" data-key="technique" data-label="Niveau 3 · Technique" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink);cursor:pointer;">Examen blanc · Niveau 3 Technique</button>' +
+        '<button data-action="examGo" data-key="niveau_general" data-label="Mise à niveau générale" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink);cursor:pointer;">Mise à niveau générale</button>' +
+        '<button data-action="goTab" data-k="progress" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink);cursor:pointer;">Voir Stats — repérer les pôles faibles</button>' +
+        '<button data-action="startSrs" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink);cursor:pointer;">Réviser — vider les questions à revoir</button></div>';
     } else {
       var todayCard = '';
       if (w.current) {
@@ -1779,11 +1835,11 @@ function tplParcours(v) {
           var ctaLabel = tt.type === 'fiche' ? 'Lire la fiche' : ('Faire ' + tt.target + ' questions');
           var ctaAction = tt.type === 'fiche' ? 'data-action="ficheGo" data-fiche="' + esc(tt.id) + '"' : 'data-action="parcoursStartQuiz" data-sub="' + esc(tt.id) + '" data-n="' + tt.target + '"';
           todayCard = '<div style="background:' + hexA(acc, 0.12) + ';border:1px solid ' + hexA(acc, 0.35) + ';border-radius:14px;padding:14px;margin-bottom:12px;">' +
-            '<div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:' + acc + ';">AUJOURD\'HUI · JOUR ' + v.parcoursDayInWeek + '/' + v.parcoursWeekLenDays + '</div>' +
-            '<div style="font:500 14px \'Manrope\',sans-serif;margin-top:8px;">' + esc(tt.type === 'quiz' ? tt.label : tt.title) + '</div>' +
-            '<button ' + ctaAction + ' style="margin-top:12px;width:100%;border:none;border-radius:12px;padding:12px;font:600 12.5px \'Manrope\',sans-serif;color:var(--on);background:' + acc + ';cursor:pointer;">' + ctaLabel + '</button></div>';
+            '<div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:' + acc + ';">AUJOURD\'HUI · JOUR ' + v.parcoursDayInWeek + '/' + v.parcoursWeekLenDays + '</div>' +
+            '<div style="font:500 14px \'Hanken Grotesk\',sans-serif;margin-top:8px;">' + esc(tt.type === 'quiz' ? tt.label : tt.title) + '</div>' +
+            '<button ' + ctaAction + ' style="margin-top:12px;width:100%;border:none;border-radius:12px;padding:12px;font:600 12.5px \'Hanken Grotesk\',sans-serif;color:var(--on);background:' + acc + ';cursor:pointer;">' + ctaLabel + '</button></div>';
         } else {
-          todayCard = '<div style="background:' + hexA(acc, 0.12) + ';border:1px solid ' + hexA(acc, 0.35) + ';border-radius:14px;padding:14px;margin-bottom:12px;display:flex;align-items:center;gap:10px;font:400 12px/1.5 \'Manrope\',sans-serif;color:var(--ink2);"><span style="flex-shrink:0;color:' + acc + ';">' + icoSvg('trophy', 16) + '</span>Semaine terminée — elle va se valider et débloquer la suivante.</div>';
+          todayCard = '<div style="background:' + hexA(acc, 0.12) + ';border:1px solid ' + hexA(acc, 0.35) + ';border-radius:14px;padding:14px;margin-bottom:12px;display:flex;align-items:center;gap:10px;font:400 12px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink2);"><span style="flex-shrink:0;color:' + acc + ';">' + icoSvg('trophy', 16) + '</span>Semaine terminée — elle va se valider et débloquer la suivante.</div>';
         }
       }
       var todayIdx = w.todayTask ? w.tasks.indexOf(w.todayTask) : -1;
@@ -1795,31 +1851,31 @@ function tplParcours(v) {
     }
     return '<div style="margin-top:12px;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--panel);">' +
       '<button data-action="parcoursToggleWeek" data-n="' + w.n + '" style="width:100%;background:none;border:none;padding:15px 16px;display:flex;align-items:center;gap:12px;cursor:pointer;color:var(--ink);text-align:left;">' +
-      '<span style="flex-shrink:0;position:relative;width:38px;height:38px;border-radius:50%;background:conic-gradient(' + acc + ' ' + (w.pct * 3.6) + 'deg,var(--line) ' + (w.pct * 3.6) + 'deg 360deg);display:flex;align-items:center;justify-content:center;">' +
-      '<span style="width:32px;height:32px;border-radius:50%;background:var(--panel);display:flex;align-items:center;justify-content:center;font:600 12px \'Manrope\',sans-serif;color:' + acc + ';">' + (w.validated ? icoSvg('check', 14) : w.n) + '</span></span>' +
-      '<span style="flex:1;min-width:0;"><span style="display:block;font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:' + acc + ';">SEMAINE ' + w.n + (w.range ? ' · ' + esc(w.range) : '') + (w.priority ? ' · priorisée' : '') + esc(statusTag) + '</span>' +
-      '<span style="display:block;font:500 13.5px \'Manrope\',sans-serif;margin-top:4px;">' + esc(w.title) + '</span></span>' +
+      '<span class="pctring" data-ring-pct="' + w.pct + '" data-ring-color="' + acc + '" style="flex-shrink:0;position:relative;width:38px;height:38px;border-radius:50%;background:conic-gradient(var(--line) 0deg,var(--line) 360deg);display:flex;align-items:center;justify-content:center;">' +
+      '<span style="width:32px;height:32px;border-radius:50%;background:var(--panel);display:flex;align-items:center;justify-content:center;font:600 12px \'Hanken Grotesk\',sans-serif;color:' + acc + ';">' + (w.validated ? icoSvg('check', 14) : w.n) + '</span></span>' +
+      '<span style="flex:1;min-width:0;"><span style="display:block;font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:' + acc + ';">SEMAINE ' + w.n + (w.range ? ' · ' + esc(w.range) : '') + (w.priority ? ' · priorisée' : '') + esc(statusTag) + '</span>' +
+      '<span style="display:block;font:500 13.5px \'Hanken Grotesk\',sans-serif;margin-top:4px;">' + esc(w.title) + '</span></span>' +
       '<span style="flex-shrink:0;color:' + acc + ';transition:transform .25s;transform:rotate(' + (w.open ? '90deg' : '0deg') + ');">' + icoSvg('chevron', 15) + '</span></button>' +
-      (w.open ? '<div style="padding:0 16px 16px;">' + body + '<div style="margin-top:14px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:11px 13px;"><div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--acc2);margin-bottom:4px;">VALIDATION</div><div style="font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink2);">' + esc(w.validation) + '</div></div></div>' : '') +
+      (w.open ? '<div style="padding:0 16px 16px;">' + body + '<div style="margin-top:14px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:11px 13px;"><div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--acc2);margin-bottom:4px;">VALIDATION</div><div style="font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + esc(w.validation) + '</div></div></div>' : '') +
       '</div>';
   }).join('');
   var ongoing = v.parcoursOngoing.map(function (o) {
-    return '<button data-action="subGo" data-sub="' + esc(o.id) + '" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:8px 13px;font:500 11.5px \'Manrope\',sans-serif;color:var(--ink2);cursor:pointer;">' + esc(o.label) + '</button>';
+    return '<button data-action="subGo" data-sub="' + esc(o.id) + '" class="hv-a" style="text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:8px 13px;font:500 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);cursor:pointer;">' + esc(o.label) + '</button>';
   }).join('');
   var paceColor = v.parcoursPaceStatus === 'avance' ? 'var(--acc2)' : v.parcoursPaceStatus === 'retard' ? 'var(--due)' : 'var(--ink2)';
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:58px 24px 0;"><button data-action="goBack" class="btn-back hv-a"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
     '<div class="folio-kicker" style="margin-top:16px;">MON PARCOURS</div>' +
     '<div style="display:flex;align-items:center;gap:16px;margin-top:14px;">' +
-    '<div style="flex-shrink:0;position:relative;width:64px;height:64px;border-radius:50%;background:conic-gradient(var(--acc) ' + (v.parcoursOverallPct * 3.6) + 'deg,var(--line) ' + (v.parcoursOverallPct * 3.6) + 'deg 360deg);display:flex;align-items:center;justify-content:center;">' +
-    '<span style="width:54px;height:54px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:600 13px \'Manrope\',sans-serif;color:var(--acc);">' + v.parcoursOverallPct + '%</span></div>' +
+    '<div class="pctring" data-ring-pct="' + v.parcoursOverallPct + '" data-ring-color="var(--acc)" style="flex-shrink:0;position:relative;width:64px;height:64px;border-radius:50%;background:conic-gradient(var(--line) 0deg,var(--line) 360deg);display:flex;align-items:center;justify-content:center;">' +
+    '<span style="width:54px;height:54px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:600 13px \'Hanken Grotesk\',sans-serif;color:var(--acc);">' + v.parcoursOverallPct + '%</span></div>' +
     '<div><div class="folio-num" style="font-size:24px;">Semaine ' + v.parcoursCurrentWeek + ' <span style="font-style:italic;color:var(--ink3);font-size:16px;">/ 9</span></div>' +
-    '<div style="font:400 11.5px \'Manrope\',sans-serif;color:var(--ink3);margin-top:4px;">Jour ' + v.parcoursDayInWeek + '/' + v.parcoursWeekLenDays + ' de cette semaine</div></div></div>' +
+    '<div style="font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:4px;">Jour ' + v.parcoursDayInWeek + '/' + v.parcoursWeekLenDays + ' de cette semaine</div></div></div>' +
     '<div style="margin-top:16px;display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--panel);border:1px solid var(--line);border-left:3px solid ' + paceColor + ';border-radius:4px;padding:12px 14px;">' +
-    '<span style="font:500 12px \'Manrope\',sans-serif;color:' + paceColor + ';">' + esc(v.parcoursPaceLabel || '') + '</span>' +
-    '<span style="font:400 11px \'Manrope\',sans-serif;color:var(--ink3);flex-shrink:0;">Objectif · ' + esc(v.parcoursDeadlineLabel || '') + '</span></div></div>' +
+    '<span style="font:500 12px \'Hanken Grotesk\',sans-serif;color:' + paceColor + ';">' + esc(v.parcoursPaceLabel || '') + '</span>' +
+    '<span style="font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink3);flex-shrink:0;">Objectif · ' + esc(v.parcoursDeadlineLabel || '') + '</span></div></div>' +
     '<div style="margin:24px 24px 0;">' + weeks + '</div>' +
-    '<div style="margin:24px 24px 0;padding-top:24px;border-top:1px solid var(--line);"><div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--ink3);">ENTRAÎNEMENT CONTINU · TOUTE L\'ANNÉE</div>' +
+    '<div style="margin:24px 24px 0;padding-top:24px;border-top:1px solid var(--line);"><div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--ink3);">ENTRAÎNEMENT CONTINU · TOUTE L\'ANNÉE</div>' +
     '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">' + ongoing + '</div></div>' +
     '<div style="height:26px;"></div></div>';
 }
@@ -1833,22 +1889,22 @@ function tplSearch(v) {
       var icon = r.kind === 'fiche' ? 'book' : r.kind === 'culture' ? 'compass' : 'calculator';
       return '<button data-action="searchGo" data-kind="' + esc(r.kind) + '" data-id="' + esc(r.id) + '" class="hv-a stagger" style="animation-delay:' + (i * 0.03).toFixed(2) + 's;width:100%;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px 16px;display:flex;align-items:center;gap:12px;cursor:pointer;color:var(--ink);box-sizing:border-box;">' +
         '<span class="pos-ico tinted" style="color:var(--acc);">' + icoSvg(icon, 16) + '</span>' +
-        '<span style="flex:1;min-width:0;"><span style="display:block;font:500 9.5px \'Manrope\',sans-serif;letter-spacing:.05em;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(r.path) + '</span>' +
-        '<span style="display:block;font:500 13.5px \'Manrope\',sans-serif;margin-top:4px;">' + esc(r.title) + '</span></span>' +
-        '<span style="font:500 9.5px \'Manrope\',sans-serif;color:var(--dim);flex-shrink:0;text-align:right;">' + esc(r.meta) + '</span></button>';
+        '<span style="flex:1;min-width:0;"><span style="display:block;font:500 9.5px \'Hanken Grotesk\',sans-serif;letter-spacing:.05em;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(r.path) + '</span>' +
+        '<span style="display:block;font:500 13.5px \'Hanken Grotesk\',sans-serif;margin-top:4px;">' + esc(r.title) + '</span></span>' +
+        '<span style="font:500 9.5px \'Hanken Grotesk\',sans-serif;color:var(--dim);flex-shrink:0;text-align:right;">' + esc(r.meta) + '</span></button>';
     }).join('');
   } else if (qTrim.length >= 2) {
-    list = '<div class="stagger" style="text-align:center;padding:30px 20px;">' + illuEmpty() + '<div style="color:var(--ink2);font:500 13px \'Manrope\',sans-serif;margin-top:12px;">Aucun résultat pour « ' + esc(qTrim) + ' ».</div></div>';
+    list = '<div class="stagger" style="text-align:center;padding:30px 20px;">' + illuEmpty() + '<div style="color:var(--ink2);font:500 13px \'Hanken Grotesk\',sans-serif;margin-top:12px;">Aucun résultat pour « ' + esc(qTrim) + ' ».</div></div>';
   } else if (qTrim.length === 1) {
-    list = '<div style="text-align:center;padding:44px 20px;color:var(--ink3);font:400 13px \'Manrope\',sans-serif;">Continuez à taper…</div>';
+    list = '<div style="text-align:center;padding:44px 20px;color:var(--ink3);font:400 13px \'Hanken Grotesk\',sans-serif;">Continuez à taper…</div>';
   } else {
-    list = '<div style="text-align:center;padding:44px 20px;color:var(--ink3);font:400 13px \'Manrope\',sans-serif;">Cherchez un cours, une notion ou une catégorie de questions — par exemple « crypto », « lombard » ou « succession ».</div>';
+    list = '<div style="text-align:center;padding:44px 20px;color:var(--ink3);font:400 13px \'Hanken Grotesk\',sans-serif;">Cherchez un cours, une notion ou une catégorie de questions — par exemple « crypto », « lombard » ou « succession ».</div>';
   }
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:58px 24px 0;"><button data-action="goBack" class="btn-back hv-a"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
-    '<div style="font:300 30px/1.15 Manrope,sans-serif;letter-spacing:-.02em;margin-top:16px;">Rechercher</div></div>' +
+    '<div style="font:300 30px/1.15 \'Fraunces\',sans-serif;letter-spacing:-.02em;margin-top:16px;">Rechercher</div></div>' +
     '<div style="margin:24px 24px 0;">' +
-    '<input id="searchInput" data-search-input value="' + esc(q) + '" placeholder="Crypto, PER, succession…" style="width:100%;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px;font:500 14px \'Manrope\',sans-serif;color:var(--ink);outline:none;" /></div>' +
+    '<input id="searchInput" data-search-input value="' + esc(q) + '" placeholder="Crypto, PER, succession…" style="width:100%;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px;font:500 14px \'Hanken Grotesk\',sans-serif;color:var(--ink);outline:none;" /></div>' +
     '<div style="margin:16px 24px 0;display:flex;flex-direction:column;gap:9px;">' + list + '</div>' +
     '<div style="height:26px;"></div></div>';
 }
@@ -1860,17 +1916,17 @@ function tplHome(v) {
     return '<span style="display:inline-block;height:100%;width:' + w + '%;background:' + poleAccent(p.label) + ';"></span>';
   }).join('');
   var allocLegend = v.poles.map(function (p) {
-    return '<div style="display:flex;align-items:center;gap:6px;min-width:0;"><span style="width:7px;height:7px;border-radius:50%;background:' + poleAccent(p.label) + ';flex-shrink:0;"></span><span style="font:400 11px \'Manrope\',sans-serif;color:var(--ink2);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(p.label) + '</span><span style="font:600 11px \'Manrope\',sans-serif;color:' + poleAccent(p.label) + ';flex-shrink:0;">' + p.pct + '%</span></div>';
+    return '<div style="display:flex;align-items:center;gap:6px;min-width:0;"><span style="width:7px;height:7px;border-radius:50%;background:' + poleAccent(p.label) + ';flex-shrink:0;"></span><span style="font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(p.label) + '</span><span style="font:600 11px \'Hanken Grotesk\',sans-serif;color:' + poleAccent(p.label) + ';flex-shrink:0;">' + p.pct + '%</span></div>';
   }).join('');
   var weakRows = v.weakChips.map(function (w) {
     return '<button data-action="weakGo" data-pole="' + esc(w.label) + '" class="ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);">' +
-      '<span style="flex:1;font:400 12.5px \'Manrope\',sans-serif;">' + esc(w.label) + '</span>' +
-      '<span style="font:500 12px \'Manrope\',sans-serif;color:var(--due);flex-shrink:0;">' + w.pct + ' %</span>' +
-      '<span style="font:400 13px Manrope,sans-serif;color:var(--dim);flex-shrink:0;">&rsaquo;</span></button>';
+      '<span style="flex:1;font:400 12.5px \'Hanken Grotesk\',sans-serif;">' + esc(w.label) + '</span>' +
+      '<span style="font:500 12px \'Hanken Grotesk\',sans-serif;color:var(--due);flex-shrink:0;">' + w.pct + ' %</span>' +
+      '<span style="font:400 13px \'Hanken Grotesk\',sans-serif;color:var(--dim);flex-shrink:0;">&rsaquo;</span></button>';
   }).join('');
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:54px 24px 14px;display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--rule);">' +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.18em;color:var(--acc);">DOSSIER CGP</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.18em;color:var(--acc);">DOSSIER CGP</div>' +
     '<button data-action="goSearch" aria-label="Rechercher" style="background:none;border:none;color:var(--ink3);cursor:pointer;padding:4px;">' + ICON_SEARCH + '</button></div>' +
     '<div style="padding:22px 24px 0;"><div class="folio-num" style="font-size:38px;">' + esc(v.greeting) + '<br><span style="font-style:italic;color:var(--acc);">' + esc(v.userName) + '</span></div></div>' +
     '<div style="margin:22px 24px 0;"><div class="folio-kicker">RÉPARTITION DU DOSSIER</div>' +
@@ -1878,53 +1934,53 @@ function tplHome(v) {
     '<div style="margin-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:9px 16px;">' + allocLegend + '</div></div>' +
     (v.examDate ? '<div class="ledger-row" style="margin:18px 24px 0;padding-left:0;">' +
       '<span class="folio-num" style="font-size:22px;color:var(--due);flex-shrink:0;">' + (v.examDaysLeft > 0 ? 'J-' + v.examDaysLeft : (v.examDaysLeft === 0 ? 'J-0' : '—')) + '</span>' +
-      '<span style="font:400 11.5px/1.4 \'Manrope\',sans-serif;color:var(--ink2);flex:1;">avant l\'examen · ' + v.examCoveragePct + '% du programme vu au moins une fois</span></div>' : '') +
+      '<span style="font:400 11.5px/1.4 \'Hanken Grotesk\',sans-serif;color:var(--ink2);flex:1;">avant l\'examen · ' + v.examCoveragePct + '% du programme vu au moins une fois</span></div>' : '') +
     '<div style="margin:0 24px;"><button data-action="goParcours" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;">' +
     (v.parcoursStartedFlag
-      ? '<span style="flex-shrink:0;position:relative;width:34px;height:34px;border-radius:50%;background:conic-gradient(var(--acc) ' + (v.parcoursOverallPct * 3.6) + 'deg,var(--line) ' + (v.parcoursOverallPct * 3.6) + 'deg 360deg);display:flex;align-items:center;justify-content:center;"><span style="width:28px;height:28px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:600 10.5px \'Manrope\',sans-serif;color:var(--acc);">' + v.parcoursOverallPct + '%</span></span>'
+      ? '<span class="pctring" data-ring-pct="' + v.parcoursOverallPct + '" data-ring-color="var(--acc)" style="flex-shrink:0;position:relative;width:34px;height:34px;border-radius:50%;background:conic-gradient(var(--line) 0deg,var(--line) 360deg);display:flex;align-items:center;justify-content:center;"><span style="width:28px;height:28px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:600 10.5px \'Hanken Grotesk\',sans-serif;color:var(--acc);">' + v.parcoursOverallPct + '%</span></span>'
       : '<span class="pos-ico tinted" style="color:var(--acc);">' + icoSvg('compass', 16) + '</span>') +
-    '<span style="flex:1;"><span style="display:block;font:500 13.5px \'Manrope\',sans-serif;">Mon parcours</span><span style="display:block;font:400 11.5px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(v.parcoursWeekLabel) + '</span></span>' +
+    '<span style="flex:1;"><span style="display:block;font:500 13.5px \'Hanken Grotesk\',sans-serif;">Mon parcours</span><span style="display:block;font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(v.parcoursWeekLabel) + '</span></span>' +
     '<span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button></div>' +
     '<div class="card-hero" style="margin:22px 24px 0;border-radius:16px;padding:22px;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--acc);display:flex;flex-direction:column;gap:16px;">' +
     '<div style="display:flex;justify-content:space-between;align-items:flex-start;"><div>' +
     '<div class="folio-kicker">DÉFI DU JOUR</div>' +
-    '<div class="folio-num" style="font-size:44px;margin-top:8px;">5<span style="font-size:14px;font-family:\'Manrope\',sans-serif;font-weight:500;letter-spacing:0;color:var(--ink2);"> questions sur</span></div>' +
-    '<div style="font:500 13px/1.5 \'Manrope\',sans-serif;color:var(--acc);margin-top:4px;">' + esc(v.dailyTopics.join(' · ') || 'toutes les thématiques') + '</div></div>' +
-    '<div style="width:50px;height:50px;border-radius:50%;background:conic-gradient(var(--acc) 0turn ' + v.dailyTurn + ',var(--line) ' + v.dailyTurn + ' 1turn);display:flex;align-items:center;justify-content:center;flex-shrink:0;"><div style="width:40px;height:40px;border-radius:50%;background:var(--panel);display:flex;align-items:center;justify-content:center;font:500 11px \'Manrope\',sans-serif;">' + v.dailyPct + '%</div></div></div>' +
+    '<div class="folio-num" style="font-size:44px;margin-top:8px;">5<span style="font-size:14px;font-family:\'Hanken Grotesk\',sans-serif;font-weight:500;letter-spacing:0;color:var(--ink2);"> questions sur</span></div>' +
+    '<div style="font:500 13px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--acc);margin-top:4px;">' + esc(v.dailyTopics.join(' · ') || 'toutes les thématiques') + '</div></div>' +
+    '<div class="pctring" data-ring-pct="' + v.dailyPct + '" data-ring-color="var(--acc)" style="width:50px;height:50px;border-radius:50%;background:conic-gradient(var(--line) 0deg,var(--line) 360deg);display:flex;align-items:center;justify-content:center;flex-shrink:0;"><div style="width:40px;height:40px;border-radius:50%;background:var(--panel);display:flex;align-items:center;justify-content:center;font:500 11px \'Hanken Grotesk\',sans-serif;">' + v.dailyPct + '%</div></div></div>' +
     '<div class="progress-thin"><span style="width:' + v.dailyPct + '%;transform-origin:left;animation:kfFill 1.1s cubic-bezier(.16,1,.3,1) both;"></span></div>' +
     '<button data-action="startDaily" class="btn-cta" style="animation:kfGlow 3.2s ease-in-out infinite;">Je me lance · 3 min</button>' +
-    '<div style="font:400 10.5px \'Manrope\',sans-serif;color:var(--ink3);text-align:center;margin-top:-8px;">Se tromper aussi, ça fait progresser.</div></div>' +
+    '<div style="font:400 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);text-align:center;margin-top:-8px;">Se tromper aussi, ça fait progresser.</div></div>' +
     '<div class="ledger-total" style="margin:24px 24px 0;display:flex;flex-direction:column;gap:14px;">' +
     '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;">' +
     '<div><div class="folio-kicker">MAÎTRISE</div><div style="display:flex;align-items:baseline;gap:10px;margin-top:6px;"><div class="folio-num" style="font-size:46px;"><span data-countup="' + v.mastery + '" data-countup-suffix="%">0%</span></div>' + chipDelta(v.masteryDelta || 0) + '</div></div>' +
     '<button data-action="goSrs" style="background:none;border:none;text-align:right;cursor:pointer;color:var(--due);"><div class="folio-num" style="font-size:30px;color:var(--due);"><span data-countup="' + v.dueCount + '">0</span></div><div class="folio-kicker" style="margin-top:4px;justify-content:flex-end;color:var(--due);">À REVOIR</div></button></div>' +
     miniSpark(v.masteryHistory, 280, 46, 'var(--acc)') +
     '</div>' +
-    '<div style="margin:8px 24px 0;font:400 10.5px/1.5 \'Manrope\',sans-serif;color:var(--ink3);">Ce sont deux choses différentes : <b style="color:var(--ink2);">maîtrise</b> = % de bonnes réponses (moyenne tous pôles) · <b style="color:var(--ink2);">à revoir</b> = nombre de questions dont la répétition espacée arrive à échéance aujourd\'hui, quel que soit ton niveau dessus.</div>' +
+    '<div style="margin:8px 24px 0;font:400 10.5px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink3);">Ce sont deux choses différentes : <b style="color:var(--ink2);">maîtrise</b> = % de bonnes réponses (moyenne tous pôles) · <b style="color:var(--ink2);">à revoir</b> = nombre de questions dont la répétition espacée arrive à échéance aujourd\'hui, quel que soit ton niveau dessus.</div>' +
     (v.weakChips.length ? '<div style="margin:26px 24px 0;"><div class="folio-kicker">POINTS FAIBLES</div>' +
     '<div class="ledger" style="margin-top:6px;">' + weakRows + '</div></div>' : '') +
     (v.flaggedTopics.length ? '<div style="margin:26px 24px 0;"><div class="folio-kicker" style="color:var(--due);">À RETRAVAILLER</div>' +
       '<div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">' + v.flaggedTopics.map(function (t) {
         return '<div class="feedback-box due">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
-          '<span style="font:500 12.5px \'Manrope\',sans-serif;flex:1;min-width:0;">' + esc(t.label) + '</span>' +
+          '<span style="font:500 12.5px \'Hanken Grotesk\',sans-serif;flex:1;min-width:0;">' + esc(t.label) + '</span>' +
           '<button data-action="flagTopic" data-cat="' + esc(t.catId) + '" style="flex-shrink:0;background:none;border:none;padding:2px 4px;color:var(--ink3);cursor:pointer;">' + icoSvg('cross', 13) + '</button></div>' +
           '<div style="display:flex;gap:8px;margin-top:10px;">' +
-          (t.theoryId ? '<button data-action="subGo" data-theory="' + esc(t.theoryId) + '" style="flex:1;background:none;border:1px solid var(--line);border-radius:12px;padding:8px;font:500 11.5px \'Manrope\',sans-serif;color:var(--ink2);cursor:pointer;">Revoir le cours</button>' : '') +
-          '<button data-action="subGo" data-sub="' + esc(t.catId) + '" style="flex:1;background:var(--due);border:none;border-radius:12px;padding:8px;font:600 11.5px \'Manrope\',sans-serif;color:var(--on);cursor:pointer;">S\'entraîner</button>' +
+          (t.theoryId ? '<button data-action="subGo" data-theory="' + esc(t.theoryId) + '" style="flex:1;background:none;border:1px solid var(--line);border-radius:12px;padding:8px;font:500 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);cursor:pointer;">Revoir le cours</button>' : '') +
+          '<button data-action="subGo" data-sub="' + esc(t.catId) + '" style="flex:1;background:var(--due);border:none;border-radius:12px;padding:8px;font:600 11.5px \'Hanken Grotesk\',sans-serif;color:var(--on);cursor:pointer;">S\'entraîner</button>' +
           '</div></div>';
       }).join('') + '</div></div>' : '') +
     '<div style="margin:26px 24px 0;padding-top:20px;border-top:1px solid var(--rule);"><div class="folio-kicker">EXPLORER</div>' +
     '<div class="ledger" style="margin-top:6px;">' +
-    '<button data-action="goBrowse" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;"><span class="folio-num" style="font-size:26px;width:44px;flex-shrink:0;">' + v.catCount + '</span><span style="flex:1;font:400 12.5px \'Manrope\',sans-serif;color:var(--ink2);">Catégories</span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
-    '<button data-action="goExamPick" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;"><span class="folio-num" style="font-size:26px;width:44px;flex-shrink:0;">' + v.examFormatCount + '</span><span style="flex:1;font:400 12.5px \'Manrope\',sans-serif;color:var(--ink2);">Examens blancs</span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button></div></div>' +
+    '<button data-action="goBrowse" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;"><span class="folio-num" style="font-size:26px;width:44px;flex-shrink:0;">' + v.catCount + '</span><span style="flex:1;font:400 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);">Catégories</span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
+    '<button data-action="goExamPick" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;"><span class="folio-num" style="font-size:26px;width:44px;flex-shrink:0;">' + v.examFormatCount + '</span><span style="flex:1;font:400 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);">Examens blancs</span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button></div></div>' +
     '<div style="margin:26px 24px 0;"><div class="folio-kicker">OUTILS</div>' +
     '<div class="ledger" style="margin-top:6px;">' +
     '<button data-action="goBuilder" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;">' +
-    '<span class="pos-ico tinted" style="color:var(--acc);">' + icoSvg('sliders', 16) + '</span><span style="flex:1;"><span style="display:block;font:500 13.5px \'Manrope\',sans-serif;">Créer ma session</span><span style="display:block;font:400 11.5px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">Domaines, formats et niveau au choix</span></span>' +
+    '<span class="pos-ico tinted" style="color:var(--acc);">' + icoSvg('sliders', 16) + '</span><span style="flex:1;"><span style="display:block;font:500 13.5px \'Hanken Grotesk\',sans-serif;">Créer ma session</span><span style="display:block;font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">Domaines, formats et niveau au choix</span></span>' +
     '<span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
-    '<button data-action="goLabo" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;"><span class="pos-ico tinted" style="color:var(--acc);">' + icoSvg('flask', 16) + '</span><span style="flex:1;"><span style="display:block;font:500 13px \'Manrope\',sans-serif;">Labo</span><span style="display:block;font:400 11px \'Manrope\',sans-serif;color:var(--ink2);margin-top:2px;">5 simulateurs</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
-    '<button data-action="goMental" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;"><span class="pos-ico" style="background:rgba(61,169,252,.14);color:var(--info);">' + icoSvg('clock', 16) + '</span><span style="flex:1;"><span style="display:block;font:500 13px \'Manrope\',sans-serif;">Calcul mental</span><span style="display:block;font:400 11px \'Manrope\',sans-serif;color:var(--ink2);margin-top:2px;">10 questions chrono</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button></div></div>' +
+    '<button data-action="goLabo" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;"><span class="pos-ico tinted" style="color:var(--acc);">' + icoSvg('flask', 16) + '</span><span style="flex:1;"><span style="display:block;font:500 13px \'Hanken Grotesk\',sans-serif;">Labo</span><span style="display:block;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:2px;">5 simulateurs</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
+    '<button data-action="goMental" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);padding-left:0;"><span class="pos-ico" style="background:rgba(61,169,252,.14);color:var(--info);">' + icoSvg('clock', 16) + '</span><span style="flex:1;"><span style="display:block;font:500 13px \'Hanken Grotesk\',sans-serif;">Calcul mental</span><span style="display:block;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:2px;">10 questions chrono</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button></div></div>' +
     '<div style="height:26px;"></div></div>';
 }
 
@@ -1938,9 +1994,9 @@ function tplBrowse(v) {
   var activeAcc = active ? poleAccent(active.label) : 'var(--acc)';
   var cats = active ? active.cats.map(function (c) {
     return '<button data-action="catGo" data-cat="' + esc(c.id) + '" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);">' +
-      '<span style="flex:1;font:400 13px/1.4 \'Manrope\',sans-serif;">' + esc(c.label) + '</span>' +
-      '<span style="font:500 10px \'Manrope\',sans-serif;color:var(--dim);letter-spacing:.06em;flex-shrink:0;">' + esc(c.badge) + '</span>' +
-      '<span style="font:400 14px Manrope,sans-serif;color:' + activeAcc + ';flex-shrink:0;">&rsaquo;</span></button>';
+      '<span style="flex:1;font:400 13px/1.4 \'Hanken Grotesk\',sans-serif;">' + esc(c.label) + '</span>' +
+      '<span style="font:500 10px \'Hanken Grotesk\',sans-serif;color:var(--dim);letter-spacing:.06em;flex-shrink:0;">' + esc(c.badge) + '</span>' +
+      '<span style="font:400 14px \'Hanken Grotesk\',sans-serif;color:' + activeAcc + ';flex-shrink:0;">&rsaquo;</span></button>';
   }).join('') : '';
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:54px 24px 0;display:flex;justify-content:space-between;align-items:flex-start;">' +
@@ -1950,15 +2006,15 @@ function tplBrowse(v) {
     '<div class="binder-tabs" style="margin:20px 0 0;padding-left:24px;">' + rail + '<span style="flex-shrink:0;width:8px;"></span></div>' +
     '<div style="border-top:1px solid var(--rule);">' +
     (active ? '<div style="padding:16px 24px 0;display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
-      '<span style="font:500 9px \'Manrope\',sans-serif;color:var(--dim);letter-spacing:.06em;">' + esc(active.ratio) + ' bonnes réponses</span>' +
-      '<span style="display:flex;align-items:center;gap:8px;"><span style="width:44px;height:3px;background:var(--line);overflow:hidden;display:inline-block;"><span style="display:block;width:' + active.pct + '%;height:3px;background:' + activeAcc + ';transition:width .5s cubic-bezier(.16,1,.3,1);"></span></span><span style="font:500 10.5px \'Manrope\',sans-serif;color:' + activeAcc + ';">' + active.pct + '%</span></span></div>' : '') +
+      '<span style="font:500 9px \'Hanken Grotesk\',sans-serif;color:var(--dim);letter-spacing:.06em;">' + esc(active.ratio) + ' bonnes réponses</span>' +
+      '<span style="display:flex;align-items:center;gap:8px;"><span style="width:44px;height:3px;background:var(--line);overflow:hidden;display:inline-block;"><span style="display:block;width:' + active.pct + '%;height:3px;background:' + activeAcc + ';transition:width .5s cubic-bezier(.16,1,.3,1);"></span></span><span style="font:500 10.5px \'Hanken Grotesk\',sans-serif;color:' + activeAcc + ';">' + active.pct + '%</span></span></div>' : '') +
     '<div class="ledger" style="margin:8px 24px 0;">' + cats + '</div></div>' +
     '<div style="height:26px;"></div></div>';
 }
 
 function tplCat(v) {
   var subBtn = function (s) {
-    return '<button data-action="subGo" data-sub="' + esc(s.id) + '"' + (s.theory ? ' data-theory="' + esc(s.theory) + '"' : '') + (s.simu ? ' data-simu="' + esc(s.simu) + '"' : '') + ' class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);"><span style="flex:1;font:500 13px/1.4 \'Manrope\',sans-serif;">' + esc(s.label) + '</span><span style="font:500 10px \'Manrope\',sans-serif;color:var(--dim);letter-spacing:.08em;flex-shrink:0;">' + esc(s.badge) + '</span></button>';
+    return '<button data-action="subGo" data-sub="' + esc(s.id) + '"' + (s.theory ? ' data-theory="' + esc(s.theory) + '"' : '') + (s.simu ? ' data-simu="' + esc(s.simu) + '"' : '') + ' class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);"><span style="flex:1;font:500 13px/1.4 \'Hanken Grotesk\',sans-serif;">' + esc(s.label) + '</span><span style="font:500 10px \'Hanken Grotesk\',sans-serif;color:var(--dim);letter-spacing:.08em;flex-shrink:0;">' + esc(s.badge) + '</span></button>';
   };
   // Group by role (cours / outil / entraînement) rather than mixing them flatly,
   // so the sequence matches how one actually works through a topic: learn, then
@@ -1985,36 +2041,36 @@ function tplCat(v) {
 }
 
 function tplQuiz(v) {
-  var mid = '<div style="display:flex;justify-content:space-between;align-items:center;padding-top:16px;font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);"><div>' + esc(v.qCat) + (v.qIsReview ? ' <span style="color:var(--info);">· RÉVISION</span>' : '') + '</div><div style="color:var(--acc);">' + esc(v.qTypeLabel) + '</div></div>' +
+  var mid = '<div style="display:flex;justify-content:space-between;align-items:center;padding-top:16px;font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);"><div>' + esc(v.qCat) + (v.qIsReview ? ' <span style="color:var(--info);">· RÉVISION</span>' : '') + '</div><div style="color:var(--acc);">' + esc(v.qTypeLabel) + '</div></div>' +
     '<div style="display:flex;gap:14px;align-items:flex-start;margin-top:14px;">' +
     '<span class="folio-num" style="font-size:22px;color:var(--dim);flex-shrink:0;">' + esc(v.quizPos.split(' ')[0] || v.quizPos) + '</span>' +
-    '<div style="font:400 22px/1.32 Manrope,sans-serif;letter-spacing:-.008em;text-wrap:pretty;flex:1;">' + esc(v.qText) + '</div></div>';
+    '<div style="font:400 22px/1.32 \'Hanken Grotesk\',sans-serif;letter-spacing:-.008em;text-wrap:pretty;flex:1;">' + esc(v.qText) + '</div></div>';
   if (v.qHasSvg) mid += '<div style="margin-top:16px;border-radius:16px;overflow:hidden;background:#f5efe1;">' + v.qSvg + '</div>';
-  if (v.isScenario) mid += '<div style="margin-top:16px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:13px 15px;"><div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--acc);margin-bottom:5px;">SCÉNARIO</div><div style="font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);">' + esc(v.qContexte) + '</div></div>';
-  if (v.isSpot) mid += '<div style="margin-top:14px;font:400 12px/1.5 \'Manrope\',sans-serif;color:var(--due);">Une seule affirmation est fausse. Repère-la.</div>';
-  if (v.isDoc) mid += '<div style="margin-top:16px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px;font:400 12px/1.7 \'Manrope\',sans-serif;color:var(--ink2);white-space:pre-line;">' + esc(v.qDoc) + '</div>';
+  if (v.isScenario) mid += '<div style="margin-top:16px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:13px 15px;"><div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--acc);margin-bottom:5px;">SCÉNARIO</div><div style="font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + esc(v.qContexte) + '</div></div>';
+  if (v.isSpot) mid += '<div style="margin-top:14px;font:400 12px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--due);">Une seule affirmation est fausse. Repère-la.</div>';
+  if (v.isDoc) mid += '<div style="margin-top:16px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px;font:400 12px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);white-space:pre-line;">' + esc(v.qDoc) + '</div>';
   if (v.hasOptions) mid += '<div style="display:flex;flex-direction:column;gap:9px;margin-top:24px;">' + v.options.map(tplOption).join('') + '</div>';
   if (v.isVf) mid += '<div style="display:flex;gap:12px;margin-top:24px;">' + v.vfBtns.map(tplVf).join('') + '</div>';
   if (v.isCalc) mid += tplCalc(v);
   if (v.isTexte || v.isOpen) mid += tplTexte(v);
   if (v.isMemviz) mid += tplMemviz(v);
   if (v.isOrder) mid += tplOrder(v);
-  if (v.examAnswered) mid += '<div style="margin-top:24px;padding-top:18px;border-top:1px solid var(--line);animation:kfIn .3s ease both;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">RÉPONSE ENREGISTRÉE · CORRECTION À LA FIN DE L\'ÉPREUVE</div></div>';
+  if (v.examAnswered) mid += '<div style="margin-top:24px;padding-top:18px;border-top:1px solid var(--line);animation:kfIn .3s ease both;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">RÉPONSE ENREGISTRÉE · CORRECTION À LA FIN DE L\'ÉPREUVE</div></div>';
   if (v.answered) {
-    mid += '<div style="margin-top:24px;animation:kfIn .3s ease both;">';
-    if (v.wasOk) mid += '<div style="display:flex;align-items:center;gap:12px;"><span class="seal seal-sm"><span class="seal-glyph">' + icoSvg('check', 16) + '</span></span><div class="folio-num" style="font-size:24px;color:var(--acc);">Exact.<span style="font:500 12px \'Manrope\',sans-serif;letter-spacing:0;color:var(--ink3);"> +10 XP</span></div></div>';
-    if (v.wasKo) mid += '<div style="display:flex;align-items:center;gap:12px;"><span class="seal seal-wax seal-sm"><span class="seal-glyph">' + icoSvg('cross', 16) + '</span></span><div class="folio-num" style="font-size:24px;color:var(--bad);">Raté.<span style="font:500 12px \'Manrope\',sans-serif;letter-spacing:0;color:var(--ink3);"> ' + esc(v.koNote) + '</span></div></div>';
+    mid += '<div style="margin-top:24px;animation:kfPop .32s cubic-bezier(.16,1,.3,1) both;">';
+    if (v.wasOk) mid += '<div style="display:flex;align-items:center;gap:12px;"><span class="seal seal-sm"><span class="seal-glyph">' + icoSvg('check', 16) + '</span></span><div class="folio-num" style="font-size:24px;color:var(--acc);">Exact.<span style="font:500 12px \'Hanken Grotesk\',sans-serif;letter-spacing:0;color:var(--ink3);"> +10 XP</span></div></div>';
+    if (v.wasKo) mid += '<div style="display:flex;align-items:center;gap:12px;"><span class="seal seal-wax seal-sm"><span class="seal-glyph">' + icoSvg('cross', 16) + '</span></span><div class="folio-num" style="font-size:24px;color:var(--bad);">Raté.<span style="font:500 12px \'Hanken Grotesk\',sans-serif;letter-spacing:0;color:var(--ink3);"> ' + esc(v.koNote) + '</span></div></div>';
     mid += '<div class="feedback-box' + (v.wasOk ? '' : ' bad') + '" style="margin-top:14px;">' +
       (v.qFormula
-      ? '<div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:' + (v.wasOk ? 'var(--acc)' : 'var(--bad)') + ';margin-bottom:5px;">LE CALCUL</div>' +
-        '<div style="font:500 13.5px/1.6 \'Manrope\',sans-serif;color:var(--ink);white-space:pre-line;">' + esc(v.qFormula) + '</div>' +
-        (v.qExponentNote ? '<div style="font:400 11.5px/1.5 \'Manrope\',sans-serif;color:var(--ink3);margin-top:8px;padding-top:8px;border-top:1px solid var(--line);">' + esc(v.qExponentNote) + '</div>' : '') +
-        (v.qNarrative ? '<div style="font:400 13px/1.75 \'Manrope\',sans-serif;color:var(--ink2);margin-top:10px;text-wrap:pretty;white-space:pre-line;">' + esc(v.qNarrative) + '</div>' : '')
-      : '<div style="font:400 13px/1.75 \'Manrope\',sans-serif;color:var(--ink2);text-wrap:pretty;white-space:pre-line;">' + esc(v.qExplain) + '</div>') +
+      ? '<div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:' + (v.wasOk ? 'var(--acc)' : 'var(--bad)') + ';margin-bottom:5px;">LE CALCUL</div>' +
+        '<div style="font:500 13.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink);white-space:pre-line;">' + esc(v.qFormula) + '</div>' +
+        (v.qExponentNote ? '<div style="display:flex;gap:7px;align-items:flex-start;font:400 11.5px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:8px;padding-top:8px;border-top:1px solid var(--line);"><span style="flex-shrink:0;margin-top:1px;">' + icoSvg('info', 12) + '</span><span>' + esc(v.qExponentNote) + '</span></div>' : '') +
+        (v.qNarrative ? '<div style="font:400 13px/1.75 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:10px;text-wrap:pretty;white-space:pre-line;">' + esc(v.qNarrative) + '</div>' : '')
+      : '<div style="font:400 13px/1.75 \'Hanken Grotesk\',sans-serif;color:var(--ink2);text-wrap:pretty;white-space:pre-line;">' + esc(v.qExplain) + '</div>') +
       '</div>' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px;">' +
-      '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">REVOIR DANS ' + v.nextIn + ' J</div>' +
-      (v.qCatId ? '<button data-action="flagTopic" data-cat="' + esc(v.qCatId) + '" style="background:none;border:1px solid ' + (v.qFlagged ? 'var(--due)' : 'var(--line)') + ';border-radius:12px;padding:6px 11px;font:500 10.5px \'Manrope\',sans-serif;color:' + (v.qFlagged ? 'var(--due)' : 'var(--ink3)') + ';cursor:pointer;white-space:nowrap;">' + (v.qFlagged ? 'Sujet marqué' : 'Retravailler ce sujet') + '</button>' : '') +
+      '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">REVOIR DANS ' + v.nextIn + ' J</div>' +
+      (v.qCatId ? '<button data-action="flagTopic" data-cat="' + esc(v.qCatId) + '" style="background:none;border:1px solid ' + (v.qFlagged ? 'var(--due)' : 'var(--line)') + ';border-radius:12px;padding:6px 11px;font:500 10.5px \'Hanken Grotesk\',sans-serif;color:' + (v.qFlagged ? 'var(--due)' : 'var(--ink3)') + ';cursor:pointer;white-space:nowrap;">' + (v.qFlagged ? 'Sujet marqué' : 'Retravailler ce sujet') + '</button>' : '') +
       '</div></div>';
   }
   mid += '<div style="height:20px;"></div>';
@@ -2022,15 +2078,15 @@ function tplQuiz(v) {
   var footer = '<div style="padding:12px 24px 36px;border-top:1px solid var(--rule);background:var(--bg);">';
   if (v.showValidate) footer += '<button data-action="validate" class="btn-cta" style="width:100%;">' + esc(v.validateLabel) + '</button>';
   if (v.showNext) footer += '<button data-action="next" class="btn-cta" style="width:100%;">' + esc(v.nextLabel) + '</button>';
-  if (v.showHint) footer += '<div style="text-align:center;font:400 11px \'Manrope\',sans-serif;color:var(--ink3);padding:4px 0;">Touchez une réponse.</div>';
+  if (v.showHint) footer += '<div style="text-align:center;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink3);padding:4px 0;">Touchez une réponse.</div>';
   footer += '</div>';
 
   return '<div style="flex:1;display:flex;flex-direction:column;min-height:0;background:var(--bg-hi);">' +
     '<div style="padding:52px 24px 0;background:var(--bg);"><div style="display:flex;align-items:center;gap:12px;">' +
-    '<button data-action="quitQuiz" style="background:none;border:none;padding:0;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink3);cursor:pointer;">Fermer</button>' +
-    '<div style="flex:1;text-align:center;font:600 10px \'Manrope\',sans-serif;letter-spacing:.1em;color:var(--ink3);">' + esc(v.quizTitle.toUpperCase()) + '</div>' +
-    (v.examTimerLabel ? '<div style="display:flex;align-items:center;gap:4px;font:600 11px \'Manrope\',sans-serif;color:' + (v.examTimerLow ? 'var(--bad)' : 'var(--acc)') + ';margin-right:10px;">' + icoSvg('clock', 13) + esc(v.examTimerLabel) + '</div>' : '') +
-    '<div style="font:500 10.5px \'Manrope\',sans-serif;color:var(--ink3);">' + esc(v.quizPos) + '</div></div>' +
+    '<button data-action="quitQuiz" style="background:none;border:none;padding:0;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);cursor:pointer;">Fermer</button>' +
+    '<div style="flex:1;text-align:center;font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.1em;color:var(--ink3);">' + esc(v.quizTitle.toUpperCase()) + '</div>' +
+    (v.examTimerLabel ? '<div style="display:flex;align-items:center;gap:4px;font:600 11px \'Hanken Grotesk\',sans-serif;color:' + (v.examTimerLow ? 'var(--bad)' : 'var(--acc)') + ';margin-right:10px;">' + icoSvg('clock', 13) + esc(v.examTimerLabel) + '</div>' : '') +
+    '<div style="font:500 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);">' + esc(v.quizPos) + '</div></div>' +
     '<div class="progress-thin" style="margin-top:14px;"><span style="width:' + v.quizPct + '%;transition:width .35s cubic-bezier(.16,1,.3,1);"></span></div></div>' +
     '<div style="flex:1;overflow:auto;min-height:0;padding:0 24px;">' + mid + '</div>' +
     footer + '</div>';
@@ -2049,14 +2105,14 @@ function tplDone(v) {
     '<div><div class="folio-num" style="font-size:26px;color:var(--acc);">+' + v.doneXp + '</div><div class="folio-kicker" style="margin-top:6px;">XP GAGNÉS</div></div>' +
     '<div><div class="folio-num" style="font-size:26px;">' + v.doneKo + '</div><div class="folio-kicker" style="margin-top:6px;">À REVOIR</div></div>' +
     '<div><div class="folio-num" style="font-size:26px;">' + v.streak + '</div><div class="folio-kicker" style="margin-top:6px;">JOURS</div></div></div>' +
-    (v.streakMilestone ? '<div class="stagger" style="margin-top:16px;display:flex;align-items:center;gap:14px;border-top:1px solid var(--rule);padding-top:16px;">' +
-      '<span class="seal seal-sm"><span class="seal-glyph" style="font:700 15px \'Manrope\',sans-serif;">' + v.streakMilestone + '</span></span><span style="font:500 12.5px/1.4 \'Manrope\',sans-serif;color:var(--ink);"><b>' + v.streakMilestone + ' jours d\'affilée.</b><br><span style="color:var(--ink2);font-weight:400;">Une régularité qui paie, continue comme ça.</span></span></div>' : '') +
-    '<div style="font:400 13px/1.7 \'Manrope\',sans-serif;color:var(--ink2);margin-top:24px;">' + esc(v.doneNote) + '</div>' +
+    (v.streakMilestone ? '<div style="margin-top:16px;display:flex;align-items:center;gap:14px;border-top:1px solid var(--rule);padding-top:16px;animation:kfPop .45s cubic-bezier(.16,1,.3,1) both;">' +
+      '<span class="seal seal-sm" style="animation:kfStamp .4s ease both,kfPulseRing 1.6s ease-out .4s 2;"><span class="seal-glyph" style="font:700 15px \'Hanken Grotesk\',sans-serif;">' + v.streakMilestone + '</span></span><span style="font:500 12.5px/1.4 \'Hanken Grotesk\',sans-serif;color:var(--ink);"><b>' + v.streakMilestone + ' jours d\'affilée.</b><br><span style="color:var(--ink2);font-weight:400;">Une régularité qui paie, continue comme ça.</span></span></div>' : '') +
+    '<div style="font:400 13px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:24px;">' + esc(v.doneNote) + '</div>' +
     '<div style="margin-top:auto;display:flex;flex-direction:column;gap:10px;">' +
     '<button data-action="doneAgain" class="btn-cta">' + esc(v.doneCta) + '</button>' +
-    (v.doneShowFicheReview ? '<button data-action="goFicheReviewFromDone" style="background:none;border:1px solid var(--line);border-radius:12px;padding:16px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink2);cursor:pointer;">Revoir mes réponses</button>' : '') +
-    (v.doneShowParcours ? '<button data-action="goParcoursFromDone" style="background:none;border:1px solid var(--acc);border-radius:12px;padding:16px;font:600 12.5px \'Manrope\',sans-serif;color:var(--acc);cursor:pointer;">Retour au parcours</button>' : '') +
-    '<button data-action="goHome" style="background:none;border:1px solid var(--line);border-radius:12px;padding:16px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink2);cursor:pointer;">Retour à l\'accueil</button></div></div>';
+    (v.doneShowFicheReview ? '<button data-action="goFicheReviewFromDone" style="background:none;border:1px solid var(--line);border-radius:12px;padding:16px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);cursor:pointer;">Revoir mes réponses</button>' : '') +
+    (v.doneShowParcours ? '<button data-action="goParcoursFromDone" style="background:none;border:1px solid var(--acc);border-radius:12px;padding:16px;font:600 12.5px \'Hanken Grotesk\',sans-serif;color:var(--acc);cursor:pointer;">Retour au parcours</button>' : '') +
+    '<button data-action="goHome" style="background:none;border:1px solid var(--line);border-radius:12px;padding:16px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);cursor:pointer;">Retour à l\'accueil</button></div></div>';
 }
 
 function tplBuilder(v) {
@@ -2064,25 +2120,25 @@ function tplBuilder(v) {
     return '<button data-action="buildLevel" data-lv="' + l.key + '" class="lab-seg' + (l.on ? ' on' : '') + '" style="flex:1;">' + l.label + '</button>';
   }).join('');
   var doms = v.buildDoms.map(function (d) {
-    return '<button data-action="buildDom" data-dom="' + esc(d.id) + '" class="hv-c" style="background:' + (d.on ? 'var(--acc)' : 'var(--panel)') + ';color:' + (d.on ? 'var(--on)' : 'var(--ink)') + ';border:1px solid ' + (d.on ? 'var(--acc)' : 'var(--line)') + ';border-radius:12px;padding:10px 12px;font:500 12px \'Manrope\',sans-serif;cursor:pointer;text-align:left;display:flex;align-items:center;gap:6px;">' + (d.on ? icoSvg('check', 13) : '') + esc(d.label) + '</button>';
+    return '<button data-action="buildDom" data-dom="' + esc(d.id) + '" class="hv-c" style="background:' + (d.on ? 'var(--acc)' : 'var(--panel)') + ';color:' + (d.on ? 'var(--on)' : 'var(--ink)') + ';border:1px solid ' + (d.on ? 'var(--acc)' : 'var(--line)') + ';border-radius:12px;padding:10px 12px;font:500 12px \'Hanken Grotesk\',sans-serif;cursor:pointer;text-align:left;display:flex;align-items:center;gap:6px;">' + (d.on ? icoSvg('check', 13) : '') + esc(d.label) + '</button>';
   }).join('');
   var types = v.buildTypeOpts.map(function (t) {
-    return '<button data-action="buildType" data-t="' + t.id + '" class="hv-c" style="background:' + (t.on ? 'var(--acc)' : 'var(--panel)') + ';color:' + (t.on ? 'var(--on)' : 'var(--ink)') + ';border:1px solid ' + (t.on ? 'var(--acc)' : 'var(--line)') + ';border-radius:12px;padding:10px 12px;font:500 12px \'Manrope\',sans-serif;cursor:pointer;text-align:left;display:flex;align-items:center;gap:6px;">' + (t.on ? icoSvg('check', 13) : '') + esc(t.label) + ' <span style="opacity:.6;font-family:\'Manrope\',sans-serif;font-size:10px;">(' + t.count + ')</span></button>';
+    return '<button data-action="buildType" data-t="' + t.id + '" class="hv-c" style="background:' + (t.on ? 'var(--acc)' : 'var(--panel)') + ';color:' + (t.on ? 'var(--on)' : 'var(--ink)') + ';border:1px solid ' + (t.on ? 'var(--acc)' : 'var(--line)') + ';border-radius:12px;padding:10px 12px;font:500 12px \'Hanken Grotesk\',sans-serif;cursor:pointer;text-align:left;display:flex;align-items:center;gap:6px;">' + (t.on ? icoSvg('check', 13) : '') + esc(t.label) + ' <span style="opacity:.6;font-family:\'Hanken Grotesk\',sans-serif;font-size:10px;">(' + t.count + ')</span></button>';
   }).join('');
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:58px 24px 0;"><button data-action="goBack" class="btn-back hv-a"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
-    '<div style="font:300 32px/1.1 Manrope,sans-serif;letter-spacing:-.025em;margin-top:16px;">Créer <span style="font-style:italic;">ma session</span></div>' +
-    '<div style="font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:10px;">Choisis tes domaines, tes formats, ton niveau et le nombre de questions. On pioche au hasard dans toute la banque.</div></div>' +
+    '<div style="font:300 32px/1.1 \'Fraunces\',sans-serif;letter-spacing:-.025em;margin-top:16px;">Créer <span style="font-style:italic;">ma session</span></div>' +
+    '<div style="font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:10px;">Choisis tes domaines, tes formats, ton niveau et le nombre de questions. On pioche au hasard dans toute la banque.</div></div>' +
     '<div style="margin:24px 24px 0;">' +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">NIVEAU</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">NIVEAU</div>' +
     '<div style="display:flex;gap:8px;margin-top:10px;">' + levels + '</div>' +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:24px;">DOMAINES</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:24px;">DOMAINES</div>' +
     '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;">' + doms + '</div>' +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:24px;">FORMATS</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:24px;">FORMATS</div>' +
     '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;">' + types + '</div>' +
-    '<div style="margin-top:24px;"><div style="display:flex;justify-content:space-between;font:500 12px \'Manrope\',sans-serif;color:var(--ink2);"><span>Nombre de questions</span><b id="bldNV" style="color:var(--ink);font-family:\'Manrope\',sans-serif;">' + v.buildN + '</b></div>' +
+    '<div style="margin-top:24px;"><div style="display:flex;justify-content:space-between;font:500 12px \'Hanken Grotesk\',sans-serif;color:var(--ink2);"><span>Nombre de questions</span><b id="bldNV" style="color:var(--ink);font-family:\'Hanken Grotesk\',sans-serif;">' + v.buildN + '</b></div>' +
     '<input type="range" id="bldN" min="1" max="' + v.buildMaxN + '" step="1" value="' + v.buildN + '"></div>' +
-    '<div style="font:400 11.5px \'Manrope\',sans-serif;color:var(--ink3);margin-top:10px;">' + v.buildAvail + ' question' + (v.buildAvail > 1 ? 's' : '') + ' disponible' + (v.buildAvail > 1 ? 's' : '') + ' avec cette sélection' + (v.buildAvail === 0 ? ' — élargis tes critères.' : '.') + '</div>' +
+    '<div style="font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:10px;">' + v.buildAvail + ' question' + (v.buildAvail > 1 ? 's' : '') + ' disponible' + (v.buildAvail > 1 ? 's' : '') + ' avec cette sélection' + (v.buildAvail === 0 ? ' — élargis tes critères.' : '.') + '</div>' +
     '<button data-action="startBuilder"' + (v.buildAvail < 1 ? ' disabled style="opacity:.4;"' : '') + ' class="btn-cta" style="width:100%;margin-top:16px;">Lancer ma session →</button>' +
     '</div><div style="height:32px;"></div></div>';
 }
@@ -2092,23 +2148,23 @@ function tplExamPick(v) {
   var o = v.examOfficiel;
   var niveauBtn = '<button data-action="examGo" data-key="' + esc(g.key) + '" data-label="' + esc(g.label) + '" class="hv-a stagger" style="background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--info);border-radius:4px;padding:16px;display:flex;align-items:center;gap:14px;cursor:pointer;color:var(--ink);text-align:left;">' +
     '<span class="pos-ico" style="background:rgba(61,169,252,.14);color:var(--info);flex-shrink:0;">' + icoSvg('bolt', 16) + '</span>' +
-    '<span style="flex:1;"><span style="display:block;font:500 14px \'Manrope\',sans-serif;">' + esc(g.label) + '</span><span style="display:block;font:400 11.5px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(g.sub) + '</span></span>' +
-    '<span style="font:500 10px \'Manrope\',sans-serif;color:var(--info);flex-shrink:0;">' + esc(g.best) + '</span></button>';
+    '<span style="flex:1;"><span style="display:block;font:500 14px \'Hanken Grotesk\',sans-serif;">' + esc(g.label) + '</span><span style="display:block;font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(g.sub) + '</span></span>' +
+    '<span style="font:500 10px \'Hanken Grotesk\',sans-serif;color:var(--info);flex-shrink:0;">' + esc(g.best) + '</span></button>';
   var officielBtn = '<button data-action="examGo" data-key="' + esc(o.key) + '" data-label="' + esc(o.label) + '" class="hv-a stagger card-hero" style="border:1px solid var(--acc);border-radius:14px;padding:18px;display:flex;align-items:center;gap:16px;cursor:pointer;color:var(--ink);text-align:left;">' +
     '<span class="seal seal-sm" style="width:46px;height:46px;flex-shrink:0;"><span class="seal-glyph">' + icoSvg('clock', 20) + '</span></span>' +
-    '<span style="flex:1;"><span style="display:block;font:500 14px \'Manrope\',sans-serif;">' + esc(o.label) + '</span><span style="display:block;font:400 11.5px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(o.sub) + '</span></span>' +
-    '<span style="font:500 10px \'Manrope\',sans-serif;color:var(--acc);flex-shrink:0;">' + esc(o.best) + '</span></button>';
+    '<span style="flex:1;"><span style="display:block;font:500 14px \'Hanken Grotesk\',sans-serif;">' + esc(o.label) + '</span><span style="display:block;font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(o.sub) + '</span></span>' +
+    '<span style="font:500 10px \'Hanken Grotesk\',sans-serif;color:var(--acc);flex-shrink:0;">' + esc(o.best) + '</span></button>';
   var lvs = v.examLevels.map(function (e) {
     return '<button data-action="examGo" data-key="' + esc(e.key) + '" data-label="' + esc(e.label) + '" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);">' +
       '<span class="folio-num" style="font-size:24px;width:30px;flex-shrink:0;color:var(--acc);">' + e.n + '</span>' +
-      '<span style="flex:1;"><span style="display:block;font:500 13.5px \'Manrope\',sans-serif;">' + esc(e.label) + '</span><span style="display:block;font:400 11px \'Manrope\',sans-serif;color:var(--ink2);margin-top:3px;">' + esc(e.sub) + '</span></span>' +
-      '<span style="font:500 10px \'Manrope\',sans-serif;color:var(--ink3);flex-shrink:0;">' + esc(e.best) + '</span></button>';
+      '<span style="flex:1;"><span style="display:block;font:500 13.5px \'Hanken Grotesk\',sans-serif;">' + esc(e.label) + '</span><span style="display:block;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:3px;">' + esc(e.sub) + '</span></span>' +
+      '<span style="font:500 10px \'Hanken Grotesk\',sans-serif;color:var(--ink3);flex-shrink:0;">' + esc(e.best) + '</span></button>';
   }).join('');
   return '<div style="flex:1;overflow:auto;min-height:0;padding:54px 24px 0;">' +
     '<button data-action="goBack" class="btn-back hv-a"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
     '<div class="folio-kicker" style="margin-top:16px;">EXAMEN BLANC</div>' +
     '<div class="folio-num" style="font-size:32px;margin-top:12px;padding-bottom:16px;border-bottom:1px solid var(--rule);">Cinq <span style="font-style:italic;color:var(--acc);">formats</span></div>' +
-    '<div style="font:400 13px/1.7 \'Manrope\',sans-serif;color:var(--ink2);margin-top:14px;">Questions tirées au sort, sans correction avant la fin. Seuil de réussite : 60 % en entraînement, 50 % sur l\'examen officiel chronométré.</div>' +
+    '<div style="font:400 13px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:14px;">Questions tirées au sort, sans correction avant la fin. Seuil de réussite : 60 % en entraînement, 50 % sur l\'examen officiel chronométré.</div>' +
     '<div class="folio-kicker" style="margin-top:24px;color:var(--acc);">FORMAT OFFICIEL</div>' +
     '<div style="margin-top:10px;">' + officielBtn + '</div>' +
     '<div class="folio-kicker" style="margin-top:24px;color:var(--info);">CHECK RAPIDE</div>' +
@@ -2121,9 +2177,9 @@ function tplExamPick(v) {
 function tplExamResult(v) {
   var passed = v.examVerdict === 'Admis.';
   var poles = v.examByPole.map(function (p) {
-    return '<div class="ledger-row" style="padding-left:0;"><div style="flex:1;font:400 12.5px \'Manrope\',sans-serif;">' + esc(p.label) + '</div>' +
+    return '<div class="ledger-row" style="padding-left:0;"><div style="flex:1;font:400 12.5px \'Hanken Grotesk\',sans-serif;">' + esc(p.label) + '</div>' +
       '<div style="width:70px;height:3px;background:var(--line);overflow:hidden;flex-shrink:0;"><div style="width:' + p.pct + '%;height:3px;background:var(--acc);transform-origin:left;animation:kfFill 1s cubic-bezier(.16,1,.3,1) both;"></div></div>' +
-      '<div style="width:40px;text-align:right;font:500 10.5px \'Manrope\',sans-serif;color:var(--ink3);flex-shrink:0;">' + esc(p.ratio) + '</div></div>';
+      '<div style="width:40px;text-align:right;font:500 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);flex-shrink:0;">' + esc(p.ratio) + '</div></div>';
   }).join('');
   return '<div style="flex:1;overflow:auto;min-height:0;padding:54px 24px 0;">' +
     '<div class="folio-kicker">RÉSULTAT · ' + esc(v.examLabel) + '</div>' +
@@ -2138,40 +2194,40 @@ function tplExamResult(v) {
     '<div class="ledger" style="margin-top:8px;">' + poles + '</div>' +
     '<div style="margin:26px 0 0;display:flex;flex-direction:column;gap:10px;">' +
     '<button data-action="reviewExam" class="btn-cta">Revoir mes ' + v.doneKo + ' erreurs</button>' +
-    (v.doneShowParcours ? '<button data-action="goParcoursFromDone" style="background:none;border:1px solid var(--acc);border-radius:12px;padding:16px;font:600 12.5px \'Manrope\',sans-serif;color:var(--acc);cursor:pointer;">Retour au parcours</button>' : '') +
-    '<button data-action="goHome" style="background:none;border:1px solid var(--line);border-radius:12px;padding:16px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink2);cursor:pointer;">Retour à l\'accueil</button></div>' +
+    (v.doneShowParcours ? '<button data-action="goParcoursFromDone" style="background:none;border:1px solid var(--acc);border-radius:12px;padding:16px;font:600 12.5px \'Hanken Grotesk\',sans-serif;color:var(--acc);cursor:pointer;">Retour au parcours</button>' : '') +
+    '<button data-action="goHome" style="background:none;border:1px solid var(--line);border-radius:12px;padding:16px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);cursor:pointer;">Retour à l\'accueil</button></div>' +
     '<div style="height:26px;"></div></div>';
 }
 
 function tplSrs(v) {
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
-    '<div style="padding:58px 24px 0;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">MÉMOIRE</div>' +
-    '<div style="font:300 38px/1.08 Manrope,sans-serif;letter-spacing:-.025em;margin-top:14px;"><span style="font-style:italic;">' + v.dueCount + '</span> questions<br>arrivent à échéance.</div>' +
-    '<div style="font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:12px;">Ce chiffre suit la répétition espacée (1, 3, 7, 16, 35, 90 jours) : il compte toutes les questions déjà vues dont la date de révision tombe aujourd\'hui, indépendamment de ton % de maîtrise sur leur pôle.</div></div>' +
+    '<div style="padding:58px 24px 0;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">MÉMOIRE</div>' +
+    '<div style="font:300 38px/1.08 \'Fraunces\',sans-serif;letter-spacing:-.025em;margin-top:14px;"><span style="font-style:italic;">' + v.dueCount + '</span> questions<br>arrivent à échéance.</div>' +
+    '<div style="font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:12px;">Ce chiffre suit la répétition espacée (1, 3, 7, 16, 35, 90 jours) : il compte toutes les questions déjà vues dont la date de révision tombe aujourd\'hui, indépendamment de ton % de maîtrise sur leur pôle.</div></div>' +
     '<div style="margin:28px auto 0;position:relative;width:200px;height:200px;">' +
     '<div style="position:absolute;inset:0;border-radius:50%;background:conic-gradient(var(--acc),var(--due),var(--acc));animation:kfSpin 22s linear infinite;"></div>' +
     '<div style="position:absolute;inset:11px;border-radius:50%;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;">' +
-    '<div style="font:300 58px/1 Manrope,sans-serif;letter-spacing:-.03em;">' + v.dueCount + '</div>' +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:8px;">DUES AUJOURD\'HUI</div></div></div>' +
+    '<div style="font:300 58px/1 \'Fraunces\',sans-serif;letter-spacing:-.03em;">' + v.dueCount + '</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:8px;">DUES AUJOURD\'HUI</div></div></div>' +
     '<button data-action="startSrs" class="btn-cta" style="margin:32px 24px 0;width:calc(100% - 48px);">Commencer</button>' +
     '<div style="margin:32px 24px 0;display:flex;justify-content:space-between;">' +
-    '<div><div style="font:300 30px/1 Manrope,sans-serif;">' + v.learnCount + '</div><div style="font:500 9.5px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">EN COURS</div></div>' +
-    '<div><div style="font:300 30px/1 Manrope,sans-serif;color:var(--acc);">' + v.masteredCount + '</div><div style="font:500 9.5px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">MAÎTRISÉES</div></div>' +
-    '<div><div style="font:300 30px/1 Manrope,sans-serif;color:var(--dim);">' + v.unseenCount + '</div><div style="font:500 9.5px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">JAMAIS VUES</div></div></div>' +
-    '<div style="margin:24px 24px 0;padding-top:24px;border-top:1px solid var(--line);font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">1 · 3 · 7 · 16 · 35 · 90 JOURS</div>' +
-    (v.flaggedTopics.length ? '<div style="margin:24px 24px 0;padding-top:24px;border-top:1px solid var(--line);"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--due);">À RETRAVAILLER</div>' +
-      '<div style="font:400 11.5px/1.5 \'Manrope\',sans-serif;color:var(--ink3);margin-top:6px;">Sujets que tu as marqués depuis un cours ou une question — reliés ici au cours et à un entraînement ciblé.</div>' +
+    '<div><div style="font:300 30px/1 \'Fraunces\',sans-serif;">' + v.learnCount + '</div><div style="font:500 9.5px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">EN COURS</div></div>' +
+    '<div><div style="font:300 30px/1 \'Fraunces\',sans-serif;color:var(--acc);">' + v.masteredCount + '</div><div style="font:500 9.5px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">MAÎTRISÉES</div></div>' +
+    '<div><div style="font:300 30px/1 \'Fraunces\',sans-serif;color:var(--dim);">' + v.unseenCount + '</div><div style="font:500 9.5px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">JAMAIS VUES</div></div></div>' +
+    '<div style="margin:24px 24px 0;padding-top:24px;border-top:1px solid var(--line);font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">1 · 3 · 7 · 16 · 35 · 90 JOURS</div>' +
+    (v.flaggedTopics.length ? '<div style="margin:24px 24px 0;padding-top:24px;border-top:1px solid var(--line);"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--due);">À RETRAVAILLER</div>' +
+      '<div style="font:400 11.5px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:6px;">Sujets que tu as marqués depuis un cours ou une question — reliés ici au cours et à un entraînement ciblé.</div>' +
       '<div style="display:flex;flex-direction:column;gap:8px;margin-top:14px;">' + v.flaggedTopics.map(function (t) {
         return '<div style="background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:13px 14px;">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
-          '<span style="font:500 12.5px \'Manrope\',sans-serif;flex:1;min-width:0;">' + esc(t.label) + '</span>' +
-          '<span style="flex-shrink:0;font:500 10.5px \'Manrope\',sans-serif;color:var(--ink3);">' + t.pct + '%</span>' +
+          '<span style="font:500 12.5px \'Hanken Grotesk\',sans-serif;flex:1;min-width:0;">' + esc(t.label) + '</span>' +
+          '<span style="flex-shrink:0;font:500 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);">' + t.pct + '%</span>' +
           '<button data-action="flagTopic" data-cat="' + esc(t.catId) + '" style="flex-shrink:0;background:none;border:none;padding:2px 4px;color:var(--ink3);cursor:pointer;">' + icoSvg('cross', 13) + '</button></div>' +
           '<div style="display:flex;gap:8px;margin-top:10px;">' +
-          (t.theoryId ? '<button data-action="subGo" data-theory="' + esc(t.theoryId) + '" style="flex:1;background:none;border:1px solid var(--line);border-radius:12px;padding:8px;font:500 11.5px \'Manrope\',sans-serif;color:var(--ink2);cursor:pointer;">Revoir le cours</button>' : '') +
-          '<button data-action="subGo" data-sub="' + esc(t.catId) + '" style="flex:1;background:var(--due);border:none;border-radius:12px;padding:8px;font:600 11.5px \'Manrope\',sans-serif;color:var(--on);cursor:pointer;">S\'entraîner</button>' +
+          (t.theoryId ? '<button data-action="subGo" data-theory="' + esc(t.theoryId) + '" style="flex:1;background:none;border:1px solid var(--line);border-radius:12px;padding:8px;font:500 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);cursor:pointer;">Revoir le cours</button>' : '') +
+          '<button data-action="subGo" data-sub="' + esc(t.catId) + '" style="flex:1;background:var(--due);border:none;border-radius:12px;padding:8px;font:600 11.5px \'Hanken Grotesk\',sans-serif;color:var(--on);cursor:pointer;">S\'entraîner</button>' +
           '</div></div>';
-      }).join('') + '</div></div>' : (v.dueCount === 0 ? '<div style="margin:30px 24px 0;text-align:center;">' + illuEmpty() + '<div style="font:500 13px \'Manrope\',sans-serif;color:var(--ink2);margin-top:12px;">Rien à revoir pour l\'instant.</div></div>' : '')) +
+      }).join('') + '</div></div>' : (v.dueCount === 0 ? '<div style="margin:30px 24px 0;text-align:center;">' + illuEmpty() + '<div style="font:500 13px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:12px;">Rien à revoir pour l\'instant.</div></div>' : '')) +
     '<div style="height:26px;"></div></div>';
 }
 
@@ -2180,16 +2236,16 @@ function tplFicheCard(f, idx, accent, action) {
   var acc = accent || 'var(--acc)';
   var ringColor = pr >= 80 ? 'var(--acc2)' : pr > 0 ? acc : 'var(--line)';
   var badge = pr >= 80
-    ? '<span style="display:inline-flex;align-items:center;gap:4px;font:500 9px \'Manrope\',sans-serif;letter-spacing:.08em;color:var(--acc2);margin-top:4px;">' + icoSvg('check', 10) + 'MAÎTRISÉE</span>'
+    ? '<span style="display:inline-flex;align-items:center;gap:4px;font:500 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.08em;color:var(--acc2);margin-top:4px;">' + icoSvg('check', 10) + 'MAÎTRISÉE</span>'
     : pr > 0
-      ? '<span style="display:inline-flex;align-items:center;gap:4px;font:500 9px \'Manrope\',sans-serif;letter-spacing:.08em;color:' + acc + ';margin-top:4px;">' + pr + '% EN COURS</span>'
-      : '<span style="display:inline-flex;align-items:center;gap:4px;font:500 9px \'Manrope\',sans-serif;letter-spacing:.08em;color:var(--dim);margin-top:4px;">' + esc(f.meta) + '</span>';
+      ? '<span style="display:inline-flex;align-items:center;gap:4px;font:500 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.08em;color:' + acc + ';margin-top:4px;">' + pr + '% EN COURS</span>'
+      : '<span style="display:inline-flex;align-items:center;gap:4px;font:500 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.08em;color:var(--dim);margin-top:4px;">' + esc(f.meta) + '</span>';
   var numTag = idx != null ? ((idx < 9 ? '0' : '') + (idx + 1)) : '§';
   return '<button data-action="' + (action || 'ficheGo') + '" data-fiche="' + esc(f.key) + '" class="hv-c ledger-row" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;color:var(--ink);">' +
     '<span class="folio-num" style="font-size:19px;width:26px;flex-shrink:0;color:var(--dim);">' + numTag + '</span>' +
-    '<span style="flex-shrink:0;position:relative;width:38px;height:38px;border-radius:50%;background:conic-gradient(' + ringColor + ' ' + (pr * 3.6) + 'deg,var(--line) ' + (pr * 3.6) + 'deg 360deg);display:flex;align-items:center;justify-content:center;">' +
+    '<span class="pctring" data-ring-pct="' + pr + '" data-ring-color="' + ringColor + '" style="flex-shrink:0;position:relative;width:38px;height:38px;border-radius:50%;background:conic-gradient(var(--line) 0deg,var(--line) 360deg);display:flex;align-items:center;justify-content:center;">' +
     '<span style="width:32px;height:32px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;color:' + acc + ';">' + emo(f.icon, 15) + '</span></span>' +
-    '<span style="flex:1;min-width:0;"><span style="display:block;font:500 13.5px/1.35 \'Manrope\',sans-serif;">' + esc(f.title) + '</span>' + badge + '</span>' +
+    '<span style="flex:1;min-width:0;"><span style="display:block;font:500 13.5px/1.35 \'Hanken Grotesk\',sans-serif;">' + esc(f.title) + '</span>' + badge + '</span>' +
     '<span style="flex-shrink:0;color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>';
 }
 
@@ -2197,31 +2253,31 @@ function tplCourses(v) {
   var cards = v.coursePoles.map(function (p, i) {
     return '<button data-action="coursePoleGo" data-pole="' + esc(p.label) + '" class="hv-a stagger" style="animation-delay:' + (i * 0.04).toFixed(2) + 's;position:relative;overflow:hidden;width:100%;background:linear-gradient(120deg,' + hexA(p.accent, 0.16) + ',var(--panel) 60%);border:1px solid ' + hexA(p.accent, 0.35) + ';border-radius:20px;padding:19px 20px;text-align:left;cursor:pointer;color:var(--ink);display:flex;align-items:center;gap:16px;box-sizing:border-box;">' +
       '<span style="position:absolute;right:-8px;top:-16px;font-size:68px;opacity:.13;transform:rotate(8deg);pointer-events:none;">' + p.glyph + '</span>' +
-      '<span style="flex-shrink:0;position:relative;width:56px;height:56px;border-radius:50%;background:conic-gradient(' + p.accent + ' ' + (p.pct * 3.6) + 'deg,var(--line) ' + (p.pct * 3.6) + 'deg 360deg);display:flex;align-items:center;justify-content:center;">' +
-      '<span style="width:47px;height:47px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:500 12px \'Manrope\',sans-serif;color:' + p.accent + ';">' + p.pct + '%</span></span>' +
-      '<span style="flex:1;min-width:0;position:relative;"><span style="display:block;font:300 17px/1.25 Manrope,sans-serif;">' + esc(p.label) + '</span>' +
-      '<span style="display:block;font:500 9.5px \'Manrope\',sans-serif;letter-spacing:.08em;color:var(--ink3);margin-top:6px;">' + p.readCount + '/' + p.count + ' LUES · MAÎTRISE ' + p.pct + '%</span></span>' +
-      '<span style="flex-shrink:0;font:400 20px Manrope,sans-serif;color:' + p.accent + ';position:relative;">&#8250;</span></button>';
+      '<span class="pctring" data-ring-pct="' + p.pct + '" data-ring-color="' + p.accent + '" style="flex-shrink:0;position:relative;width:56px;height:56px;border-radius:50%;background:conic-gradient(var(--line) 0deg,var(--line) 360deg);display:flex;align-items:center;justify-content:center;">' +
+      '<span style="width:47px;height:47px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:500 12px \'Hanken Grotesk\',sans-serif;color:' + p.accent + ';">' + p.pct + '%</span></span>' +
+      '<span style="flex:1;min-width:0;position:relative;"><span style="display:block;font:300 17px/1.25 \'Hanken Grotesk\',sans-serif;">' + esc(p.label) + '</span>' +
+      '<span style="display:block;font:500 9.5px \'Hanken Grotesk\',sans-serif;letter-spacing:.08em;color:var(--ink3);margin-top:6px;">' + p.readCount + '/' + p.count + ' LUES · MAÎTRISE ' + p.pct + '%</span></span>' +
+      '<span style="flex-shrink:0;font:400 20px \'Hanken Grotesk\',sans-serif;color:' + p.accent + ';position:relative;">&#8250;</span></button>';
   }).join('');
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:58px 24px 0;display:flex;justify-content:space-between;align-items:flex-start;">' +
-    '<div><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">FICHES</div>' +
-    '<div style="font:300 34px/1.1 Manrope,sans-serif;letter-spacing:-.025em;margin-top:14px;">' + v.ficheCount + ' <span style="font-style:italic;">cours</span>, ' + v.coursePoles.length + ' pôles</div></div>' +
+    '<div><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">FICHES</div>' +
+    '<div style="font:300 34px/1.1 \'Fraunces\',sans-serif;letter-spacing:-.025em;margin-top:14px;">' + v.ficheCount + ' <span style="font-style:italic;">cours</span>, ' + v.coursePoles.length + ' pôles</div></div>' +
     '<button data-action="goSearch" aria-label="Rechercher" style="background:none;border:1px solid var(--line);border-radius:50%;width:30px;height:30px;display:flex;align-items:center;justify-content:center;color:var(--ink2);cursor:pointer;flex-shrink:0;margin-top:2px;">' + ICON_SEARCH + '</button></div>' +
     '<div style="margin:24px 24px 0;display:flex;flex-direction:column;gap:12px;">' + cards +
     '<button data-action="goCulture" class="hv-a" style="position:relative;overflow:hidden;width:100%;background:linear-gradient(120deg,' + hexA('#3DA9FC', 0.16) + ',var(--panel) 60%);border:1px solid ' + hexA('#3DA9FC', 0.35) + ';border-radius:20px;padding:19px 20px;text-align:left;cursor:pointer;color:var(--ink);display:flex;align-items:center;gap:16px;box-sizing:border-box;">' +
     '<span style="position:absolute;right:-8px;top:-16px;opacity:.16;transform:rotate(8deg);pointer-events:none;color:var(--info);">' + icoSvg('book', 64) + '</span>' +
-    '<span style="flex-shrink:0;position:relative;width:56px;height:56px;border-radius:50%;background:conic-gradient(var(--gold) ' + (v.cultureOverallPct * 3.6) + 'deg,var(--line) ' + (v.cultureOverallPct * 3.6) + 'deg 360deg);display:flex;align-items:center;justify-content:center;">' +
-    '<span style="width:47px;height:47px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:500 12px \'Manrope\',sans-serif;color:var(--gold);">' + v.cultureOverallPct + '%</span></span>' +
-    '<span style="flex:1;min-width:0;position:relative;"><span style="display:block;font:300 17px/1.25 Manrope,sans-serif;">Culture générale</span>' +
-    '<span style="display:block;font:500 9.5px \'Manrope\',sans-serif;letter-spacing:.08em;color:var(--ink3);margin-top:6px;">' + v.cultureTestedCount + '/' + CULTURE_METIERS.length + ' MÉTIERS · MAÎTRISE ' + v.cultureOverallPct + '%</span></span>' +
+    '<span class="pctring" data-ring-pct="' + v.cultureOverallPct + '" data-ring-color="var(--gold)" style="flex-shrink:0;position:relative;width:56px;height:56px;border-radius:50%;background:conic-gradient(var(--line) 0deg,var(--line) 360deg);display:flex;align-items:center;justify-content:center;">' +
+    '<span style="width:47px;height:47px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:500 12px \'Hanken Grotesk\',sans-serif;color:var(--gold);">' + v.cultureOverallPct + '%</span></span>' +
+    '<span style="flex:1;min-width:0;position:relative;"><span style="display:block;font:300 17px/1.25 \'Hanken Grotesk\',sans-serif;">Culture générale</span>' +
+    '<span style="display:block;font:500 9.5px \'Hanken Grotesk\',sans-serif;letter-spacing:.08em;color:var(--ink3);margin-top:6px;">' + v.cultureTestedCount + '/' + CULTURE_METIERS.length + ' MÉTIERS · MAÎTRISE ' + v.cultureOverallPct + '%</span></span>' +
     '<span style="flex-shrink:0;color:var(--ink3);position:relative;">' + icoSvg('chevron', 17) + '</span></button>' +
     '<button data-action="goFormulas" class="hv-a" style="position:relative;overflow:hidden;width:100%;background:linear-gradient(120deg,' + hexA('#00E08F', 0.16) + ',var(--panel) 60%);border:1px solid ' + hexA('#00E08F', 0.35) + ';border-radius:20px;padding:19px 20px;text-align:left;cursor:pointer;color:var(--ink);display:flex;align-items:center;gap:16px;box-sizing:border-box;">' +
     '<span style="position:absolute;right:-8px;top:-16px;opacity:.16;transform:rotate(8deg);pointer-events:none;color:var(--acc);">' + icoSvg('calculator', 64) + '</span>' +
-    '<span style="flex-shrink:0;position:relative;width:56px;height:56px;border-radius:50%;background:conic-gradient(#00E08F ' + (Math.round(100 * v.formulesSeenCount / FORMULES.length) * 3.6) + 'deg,var(--line) ' + (Math.round(100 * v.formulesSeenCount / FORMULES.length) * 3.6) + 'deg 360deg);display:flex;align-items:center;justify-content:center;">' +
-    '<span style="width:47px;height:47px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:500 12px \'Manrope\',sans-serif;color:#00E08F;">' + v.formulesSeenCount + '/' + FORMULES.length + '</span></span>' +
-    '<span style="flex:1;min-width:0;position:relative;"><span style="display:block;font:300 17px/1.25 Manrope,sans-serif;">Boîte à formules</span>' +
-    '<span style="display:block;font:500 9.5px \'Manrope\',sans-serif;letter-spacing:.08em;color:var(--ink3);margin-top:6px;">TOUTES LES MÉTHODOS DE CALCUL, PAS À PAS</span></span>' +
+    '<span class="pctring" data-ring-pct="' + Math.round(100 * v.formulesSeenCount / FORMULES.length) + '" data-ring-color="#00E08F" style="flex-shrink:0;position:relative;width:56px;height:56px;border-radius:50%;background:conic-gradient(var(--line) 0deg,var(--line) 360deg);display:flex;align-items:center;justify-content:center;">' +
+    '<span style="width:47px;height:47px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:500 12px \'Hanken Grotesk\',sans-serif;color:#00E08F;">' + v.formulesSeenCount + '/' + FORMULES.length + '</span></span>' +
+    '<span style="flex:1;min-width:0;position:relative;"><span style="display:block;font:300 17px/1.25 \'Hanken Grotesk\',sans-serif;">Boîte à formules</span>' +
+    '<span style="display:block;font:500 9.5px \'Hanken Grotesk\',sans-serif;letter-spacing:.08em;color:var(--ink3);margin-top:6px;">TOUTES LES MÉTHODOS DE CALCUL, PAS À PAS</span></span>' +
     '<span style="flex-shrink:0;color:var(--ink3);position:relative;">' + icoSvg('chevron', 17) + '</span></button>' +
     '</div>' +
     '<div style="height:26px;"></div></div>';
@@ -2229,17 +2285,35 @@ function tplCourses(v) {
 
 function tplCoursePole(v) {
   var acc = v.coursePoleAccent;
-  var cards = v.coursePoleFichesList.map(function (f, i) {
+  var hasAppro = v.coursePoleFichesAppro.length > 0;
+  // Groupées par niveau pédagogique — fondamentaux d'abord, puis
+  // approfondissement — avec un vrai séparateur de section labellisé plutôt
+  // qu'une fiche "appro" livrée en dernier sans contexte.
+  var fondCards = v.coursePoleFichesFond.map(function (f, i) {
     return '<div class="stagger" style="animation-delay:' + (i * 0.04).toFixed(2) + 's;">' + tplFicheCard(f, i, acc) + '</div>';
   }).join('');
+  var approCards = v.coursePoleFichesAppro.map(function (f, i) {
+    return '<div class="stagger" style="animation-delay:' + ((v.coursePoleFichesFond.length + i) * 0.04).toFixed(2) + 's;">' + tplFicheCard(f, v.coursePoleFichesFond.length + i, acc) + '</div>';
+  }).join('');
+  var sectionLabel = function (label, sub) {
+    return '<div style="display:flex;align-items:baseline;gap:8px;margin:' + (sub ? '22px' : '0') + ' 2px 8px;">' +
+      '<div class="folio-kicker" style="color:' + acc + ';">' + esc(label) + '</div>' +
+      (sub ? '<div style="font:400 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);">' + esc(sub) + '</div>' : '') + '</div>';
+  };
+  var cards = hasAppro
+    ? sectionLabel('FONDAMENTAUX', v.coursePoleFichesFond.length + ' fiche' + (v.coursePoleFichesFond.length > 1 ? 's' : '')) +
+      '<div class="ledger">' + fondCards + '</div>' +
+      sectionLabel('APPROFONDISSEMENT', 'pour aller plus loin') +
+      '<div class="ledger">' + approCards + '</div>'
+    : '<div class="ledger">' + fondCards + '</div>';
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:0 0 0;position:relative;background:linear-gradient(160deg,' + hexA(acc, 0.22) + ',transparent 65%);">' +
     '<div style="padding:58px 24px 22px;"><button data-action="goBack" class="btn-back hv-a" style="color:' + acc + ';"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Fiches</button>' +
     '<div style="display:flex;align-items:center;gap:14px;margin-top:16px;">' +
     '<span style="flex-shrink:0;width:50px;height:50px;border-radius:16px;background:' + hexA(acc, 0.18) + ';border:1px solid ' + hexA(acc, 0.4) + ';display:flex;align-items:center;justify-content:center;color:' + acc + ';">' + v.coursePoleGlyph + '</span>' +
-    '<div><div style="font:300 28px/1.1 Manrope,sans-serif;letter-spacing:-.02em;">' + esc(v.coursePoleLabel) + '</div>' +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">' + v.coursePoleReadCount + '/' + v.coursePoleFichesList.length + ' LUES · MAÎTRISE ' + v.coursePolePct + '% <span style="text-transform:none;letter-spacing:0;color:var(--dim);">(quiz)</span></div></div></div></div></div>' +
-    '<div class="ledger" style="margin:6px 24px 0;">' + cards + '</div>' +
+    '<div><div style="font:300 28px/1.1 \'Fraunces\',sans-serif;letter-spacing:-.02em;">' + esc(v.coursePoleLabel) + '</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">' + v.coursePoleReadCount + '/' + v.coursePoleFichesList.length + ' LUES · MAÎTRISE ' + v.coursePolePct + '% <span style="text-transform:none;letter-spacing:0;color:var(--dim);">(quiz)</span></div></div></div></div></div>' +
+    '<div style="margin:6px 24px 0;">' + cards + '</div>' +
     '<div style="height:26px;"></div></div>';
 }
 
@@ -2259,21 +2333,21 @@ function formatBody(raw, accent) {
     var intro = parts.shift().trim();
     var items = parts.map(function (s) { return s.trim().replace(/\s+/g, ' '); }).filter(Boolean);
     var html = '';
-    if (intro) html += '<div style="font:400 14px/1.75 \'Manrope\',sans-serif;color:var(--ink);">' + emphasizeCaps(esc(intro)) + '</div>';
+    if (intro) html += '<div style="font:400 14px/1.75 \'Hanken Grotesk\',sans-serif;color:var(--ink);">' + emphasizeCaps(esc(intro)) + '</div>';
     html += '<div style="display:flex;flex-direction:column;gap:10px;' + (intro ? 'margin-top:12px;' : '') + '">' + items.map(function (it) {
       return '<div style="display:flex;gap:10px;align-items:flex-start;"><span style="flex-shrink:0;width:5px;height:5px;border-radius:50%;background:' + dotColor + ';margin-top:8px;"></span>' +
-        '<span style="flex:1;font:400 13.5px/1.7 \'Manrope\',sans-serif;color:var(--ink2);">' + emphasizeCaps(esc(it)) + '</span></div>';
+        '<span style="flex:1;font:400 13.5px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + emphasizeCaps(esc(it)) + '</span></div>';
     }).join('') + '</div>';
     return html;
   }
-  return '<div style="font:400 14px/1.78 \'Manrope\',sans-serif;color:var(--ink2);">' + emphasizeCaps(esc(text)) + '</div>';
+  return '<div style="font:400 14px/1.78 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + emphasizeCaps(esc(text)) + '</div>';
 }
 function tplPara(p, i, accent) {
   var delay = ((i || 0) * 0.06).toFixed(2) + 's';
   if (p.callout) {
     return '<div class="stagger" style="animation-delay:' + delay + ';margin:10px 0;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:11px 13px;">' +
-      '<div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--gold);display:flex;align-items:center;gap:6px;"><span style="width:5px;height:5px;border-radius:50%;background:var(--gold);animation:kfBreathe 2s ease-in-out infinite;"></span>' + esc(p.label) + '</div>' +
-      '<div style="font:400 13px/1.65 \'Manrope\',sans-serif;color:var(--ink);margin-top:4px;text-wrap:pretty;">' + emphasizeCaps(esc(p.text.trim())) + '</div></div>';
+      '<div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--gold);display:flex;align-items:center;gap:6px;"><span style="width:5px;height:5px;border-radius:50%;background:var(--gold);animation:kfBreathe 2s ease-in-out infinite;"></span>' + esc(p.label) + '</div>' +
+      '<div style="font:400 13px/1.65 \'Hanken Grotesk\',sans-serif;color:var(--ink);margin-top:4px;text-wrap:pretty;">' + emphasizeCaps(esc(p.text.trim())) + '</div></div>';
   }
   if (!p.text.trim()) return '';
   return '<div class="stagger" style="animation-delay:' + delay + ';margin-top:12px;text-wrap:pretty;">' + formatBody(p.text, accent) + '</div>';
@@ -2283,39 +2357,39 @@ function tplFiche(v) {
   var acc = v.ficheAccent;
   var toc = v.ficheTocDots.map(function (d) {
     var col = d.warnish ? 'var(--due)' : acc;
-    return '<button data-action="ficheJump" data-i="' + (d.n - 1) + '" style="flex-shrink:0;min-width:28px;height:26px;padding:0 6px;border:1px solid ' + hexA(col, 0.45) + ';border-bottom:2px solid ' + col + ';background:' + hexA(col, 0.12) + ';color:' + col + ';font:500 11px \'Manrope\',sans-serif;cursor:pointer;">' + d.n + '</button>';
+    return '<button data-action="ficheJump" data-i="' + (d.n - 1) + '" style="flex-shrink:0;min-width:28px;height:26px;padding:0 6px;border:1px solid ' + hexA(col, 0.45) + ';border-bottom:2px solid ' + col + ';background:' + hexA(col, 0.12) + ';color:' + col + ';font:500 11px \'Hanken Grotesk\',sans-serif;cursor:pointer;">' + d.n + '</button>';
   }).join('');
   var sections = v.ficheSections.map(function (s, i) {
     var col = s.warnish ? 'var(--due)' : acc;
     var body = s.paras.map(function (p, pi) { return tplPara(p, pi, acc); }).join('') + (s.svg ? '<div class="stagger" style="animation-delay:' + (s.paras.length * 0.06).toFixed(2) + 's;margin-top:14px;border-radius:14px;overflow:hidden;background:#f5efe1;padding:8px;">' + s.svg + '</div>' : '');
     return '<div id="sec-' + i + '" class="thsec' + (i === 0 ? ' open' : '') + '" style="margin-top:12px;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--panel);animation:kfIn .4s cubic-bezier(.16,1,.3,1) both;animation-delay:' + (i * 0.05).toFixed(2) + 's;">' +
-      '<button data-fold-head style="width:100%;background:none;border:none;padding:14px 16px;display:flex;align-items:center;gap:12px;cursor:pointer;color:' + col + ';font:500 10px \'Manrope\',sans-serif;letter-spacing:.12em;text-align:left;">' +
-      '<span style="flex-shrink:0;width:22px;height:22px;border-radius:50%;background:' + (s.seen ? col : hexA(col, 0.16)) + ';border:1px solid ' + hexA(col, 0.4) + ';display:flex;align-items:center;justify-content:center;font:500 10px \'Manrope\',sans-serif;color:' + (s.seen ? 'var(--on)' : col) + ';">' + (s.seen ? icoSvg('check', 11) : (s.warnish ? '!' : (i + 1))) + '</span>' +
+      '<button data-fold-head style="width:100%;background:none;border:none;padding:14px 16px;display:flex;align-items:center;gap:12px;cursor:pointer;color:' + col + ';font:500 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;text-align:left;">' +
+      '<span style="flex-shrink:0;width:22px;height:22px;border-radius:50%;background:' + (s.seen ? col : hexA(col, 0.16)) + ';border:1px solid ' + hexA(col, 0.4) + ';display:flex;align-items:center;justify-content:center;font:500 10px \'Hanken Grotesk\',sans-serif;color:' + (s.seen ? 'var(--on)' : col) + ';">' + (s.seen ? icoSvg('check', 11) : (s.warnish ? '!' : (i + 1))) + '</span>' +
       '<span style="flex:1;">' + esc(s.h) + '</span><span class="fold-arr" style="flex-shrink:0;transition:transform .25s;transform:rotate(' + (i === 0 ? '90deg' : '0deg') + ');">&rsaquo;</span></button>' +
       '<div class="fold-body' + (i === 0 ? '' : ' fold-closed') + '"><div style="padding:0 16px 16px;">' + body + '</div></div></div>';
   }).join('');
   var completionBar = '<div style="margin:16px 26px 0;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:11px 13px;">' +
-    '<span id="ficheSecStatus" style="font:500 11.5px \'Manrope\',sans-serif;color:' + (v.ficheAllSectionsSeen ? 'var(--acc2)' : 'var(--ink2)') + ';">' + (v.ficheAllSectionsSeen ? icoSvg('check', 12) : v.ficheSectionsSeenCount + '/' + v.ficheSections.length) + ' sections lues</span>' +
+    '<span id="ficheSecStatus" style="font:500 11.5px \'Hanken Grotesk\',sans-serif;color:' + (v.ficheAllSectionsSeen ? 'var(--acc2)' : 'var(--ink2)') + ';">' + (v.ficheAllSectionsSeen ? icoSvg('check', 12) : v.ficheSectionsSeenCount + '/' + v.ficheSections.length) + ' sections lues</span>' +
     (v.ficheHasTest ? '<span style="width:1px;height:12px;background:var(--line);"></span>' +
-      '<span id="ficheTestStatus" style="font:500 11.5px \'Manrope\',sans-serif;color:' + (v.ficheTested ? 'var(--acc2)' : 'var(--ink2)') + ';">' + (v.ficheTested ? icoSvg('check', 12) + ' test fait' : 'test à faire') + '</span>' : '') +
-    '<span id="ficheValidatedBadge" style="margin-left:auto;font:600 10.5px \'Manrope\',sans-serif;color:var(--acc2);display:' + (v.ficheValidated ? '' : 'none') + ';">FICHE VALIDÉE</span></div>';
+      '<span id="ficheTestStatus" style="font:500 11.5px \'Hanken Grotesk\',sans-serif;color:' + (v.ficheTested ? 'var(--acc2)' : 'var(--ink2)') + ';">' + (v.ficheTested ? icoSvg('check', 12) + ' test fait' : 'test à faire') + '</span>' : '') +
+    '<span id="ficheValidatedBadge" style="margin-left:auto;font:600 10.5px \'Hanken Grotesk\',sans-serif;color:var(--acc2);display:' + (v.ficheValidated ? '' : 'none') + ';">FICHE VALIDÉE</span></div>';
   return '<div style="flex:1;overflow:auto;min-height:0;position:relative;">' +
     '<div style="position:sticky;top:0;left:0;right:0;height:3px;background:var(--line);z-index:5;"><div id="ficheProgressFill" style="height:3px;width:0%;background:' + acc + ';"></div></div>' +
     '<div style="padding:32px 26px 22px;background:linear-gradient(160deg,' + hexA(acc, 0.2) + ',transparent 70%);">' +
     '<button data-action="goBack" class="btn-back hv-a" style="color:' + acc + ';"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
     '<div style="display:flex;align-items:center;gap:14px;margin-top:16px;">' +
     '<span style="flex-shrink:0;width:52px;height:52px;border-radius:16px;background:' + hexA(acc, 0.18) + ';border:1px solid ' + hexA(acc, 0.4) + ';display:flex;align-items:center;justify-content:center;color:' + acc + ';animation:kfCalm 3.4s ease-in-out infinite;">' + emo(v.ficheIcon, 22) + '</span>' +
-    '<div style="flex:1;min-width:0;"><div style="display:flex;justify-content:space-between;align-items:center;font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);"><div>' + esc(v.ficheIdx) + '</div><div style="color:' + acc + ';">' + v.ficheMin + ' MIN</div></div>' +
+    '<div style="flex:1;min-width:0;"><div style="display:flex;justify-content:space-between;align-items:center;font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);"><div>' + esc(v.ficheIdx) + '</div><div style="color:' + acc + ';">' + v.ficheMin + ' MIN</div></div>' +
     '<div class="folio-num" style="font-size:24px;margin-top:6px;">' + esc(v.ficheTitle) + '</div></div></div>' +
-    '<div style="font:400 10px/1.6 \'Manrope\',sans-serif;color:var(--dim);margin-top:16px;">' + esc(v.ficheSource) + '</div>' +
+    '<div style="font:400 10px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--dim);margin-top:16px;">' + esc(v.ficheSource) + '</div>' +
     '<div style="margin-top:16px;display:flex;gap:8px;overflow-x:auto;padding-bottom:2px;">' + toc + '</div></div>' +
     completionBar +
     '<div style="padding:6px 26px 0;">' + sections + '</div>' +
     '<div style="padding:26px 26px 30px;display:flex;flex-direction:column;gap:10px;">' + (v.ficheHasTest
       ? '<button data-action="startFicheQuiz" class="btn-cta" style="width:100%;">Tester la fiche</button>'
-      : '<div style="text-align:center;font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink3);margin-bottom:2px;">Fiche de synthèse — aucun test dédié, elle est validée une fois toutes les sections lues.</div>' +
-        '<button data-action="startFicheReview" style="width:100%;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:16px;font:600 12.5px \'Manrope\',sans-serif;color:var(--ink);cursor:pointer;">↻ Réviser avec des questions d\'autres fiches</button>') +
-    (v.ficheHasReview ? '<button data-action="goFicheReview" style="width:100%;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:16px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink2);cursor:pointer;">Revoir les questions du test</button>' : '') +
+      : '<div style="text-align:center;font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-bottom:2px;">Fiche de synthèse — aucun test dédié, elle est validée une fois toutes les sections lues.</div>' +
+        '<button data-action="startFicheReview" style="width:100%;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:16px;font:600 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink);cursor:pointer;">↻ Réviser avec des questions d\'autres fiches</button>') +
+    (v.ficheHasReview ? '<button data-action="goFicheReview" style="width:100%;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:16px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);cursor:pointer;">Revoir les questions du test</button>' : '') +
     '</div></div>';
 }
 
@@ -2326,24 +2400,24 @@ function tplFicheReview(v) {
     return '<div style="margin-top:12px;border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:16px;">' +
       '<div style="display:flex;align-items:flex-start;gap:10px;">' +
       '<span style="flex-shrink:0;width:22px;height:22px;border-radius:50%;background:' + hexA(col, 0.18) + ';border:1px solid ' + hexA(col, 0.4) + ';display:flex;align-items:center;justify-content:center;color:' + col + ';">' + icoSvg(it.ok ? 'check' : 'cross', 12) + '</span>' +
-      '<div style="flex:1;font:400 13.5px/1.55 \'Manrope\',sans-serif;">' + (it.isReview ? '<span style="display:block;font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--info);margin-bottom:4px;">RÉVISION · FICHE PRÉCÉDENTE</span>' : '') + esc(it.text) + '</div></div>' +
-      '<div style="margin-top:10px;padding-left:32px;font:500 12px/1.6 \'Manrope\',sans-serif;color:var(--ink2);">Votre réponse : <span style="color:' + col + ';">' + esc(it.pickTxt) + '</span>' +
+      '<div style="flex:1;font:400 13.5px/1.55 \'Hanken Grotesk\',sans-serif;">' + (it.isReview ? '<span style="display:block;font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--info);margin-bottom:4px;">RÉVISION · FICHE PRÉCÉDENTE</span>' : '') + esc(it.text) + '</div></div>' +
+      '<div style="margin-top:10px;padding-left:32px;font:500 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">Votre réponse : <span style="color:' + col + ';">' + esc(it.pickTxt) + '</span>' +
       (!it.ok && it.showCorrect ? '<br>Bonne réponse : <span style="color:var(--acc2);">' + esc(it.correctTxt) + '</span>' : '') + '</div>' +
       (it.formula ? '<div class="feedback-box' + (it.ok ? '' : ' bad') + '" style="margin-top:8px;margin-left:32px;">' +
-        '<div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:' + (it.ok ? 'var(--acc2)' : 'var(--bad)') + ';margin-bottom:4px;">LE CALCUL</div>' +
-        '<div style="font:500 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink);white-space:pre-line;">' + esc(it.formula) + '</div>' +
-        (it.exponentNote ? '<div style="font:400 11px/1.5 \'Manrope\',sans-serif;color:var(--ink3);margin-top:6px;padding-top:6px;border-top:1px solid var(--line);">' + esc(it.exponentNote) + '</div>' : '') +
+        '<div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:' + (it.ok ? 'var(--acc2)' : 'var(--bad)') + ';margin-bottom:4px;">LE CALCUL</div>' +
+        '<div style="font:500 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink);white-space:pre-line;">' + esc(it.formula) + '</div>' +
+        (it.exponentNote ? '<div style="display:flex;gap:6px;align-items:flex-start;font:400 11px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:6px;padding-top:6px;border-top:1px solid var(--line);"><span style="flex-shrink:0;margin-top:1px;">' + icoSvg('info', 11) + '</span><span>' + esc(it.exponentNote) + '</span></div>' : '') +
         '</div>' : '') +
-      (it.explain ? '<div style="margin-top:8px;padding:10px 12px;background:var(--panel2);border-radius:10px;padding-left:32px;font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink3);white-space:pre-line;">' + esc(it.explain) + '</div>' : '') +
+      (it.explain ? '<div style="margin-top:8px;padding:10px 12px;background:var(--panel2);border-radius:10px;padding-left:32px;font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink3);white-space:pre-line;">' + esc(it.explain) + '</div>' : '') +
       (it.catId ? '<div style="margin-top:10px;padding-left:32px;">' +
-        '<button data-action="flagTopic" data-cat="' + esc(it.catId) + '" style="background:none;border:1px solid ' + (it.flagged ? 'var(--due)' : 'var(--line)') + ';border-radius:12px;padding:6px 11px;font:500 10.5px \'Manrope\',sans-serif;color:' + (it.flagged ? 'var(--due)' : 'var(--ink3)') + ';cursor:pointer;">' + (it.flagged ? 'Sujet marqué' : 'Retravailler ce sujet') + '</button></div>' : '') +
+        '<button data-action="flagTopic" data-cat="' + esc(it.catId) + '" style="background:none;border:1px solid ' + (it.flagged ? 'var(--due)' : 'var(--line)') + ';border-radius:12px;padding:6px 11px;font:500 10.5px \'Hanken Grotesk\',sans-serif;color:' + (it.flagged ? 'var(--due)' : 'var(--ink3)') + ';cursor:pointer;">' + (it.flagged ? 'Sujet marqué' : 'Retravailler ce sujet') + '</button></div>' : '') +
       '</div>';
   }).join('');
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:32px 26px 8px;background:linear-gradient(160deg,' + hexA(acc, 0.2) + ',transparent 70%);">' +
     '<button data-action="goBack" class="btn-back hv-a" style="color:' + acc + ';"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
-    '<div style="font:300 24px/1.2 Manrope,sans-serif;letter-spacing:-.02em;margin-top:14px;">Revoir mes réponses</div>' +
-    '<div style="font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink3);margin-top:6px;">' + esc(v.ficheTitle) + '</div></div>' +
+    '<div style="font:300 24px/1.2 \'Fraunces\',sans-serif;letter-spacing:-.02em;margin-top:14px;">Revoir mes réponses</div>' +
+    '<div style="font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:6px;">' + esc(v.ficheTitle) + '</div></div>' +
     '<div style="padding:6px 26px 30px;">' + items + '</div></div>';
 }
 
@@ -2376,7 +2450,7 @@ function chipDelta(delta, suffix) {
 }
 function tplMasteryChart(hist) {
   if (!hist || hist.length < 2) {
-    return '<div style="margin:16px 24px 0;padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:16px;font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink3);">Reviens demain pour voir ta courbe de progression réelle se dessiner ici.</div>';
+    return '<div style="margin:16px 24px 0;padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:16px;font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink3);">Reviens demain pour voir ta courbe de progression réelle se dessiner ici.</div>';
   }
   var w = 300, h = 110, pad = 8;
   var vals = hist.map(function (p) { return p.mastery; });
@@ -2394,33 +2468,33 @@ function tplMasteryChart(hist) {
   var delta = last.mastery - first.mastery;
   var deltaLabel = (delta >= 0 ? '+' : '') + delta + ' points depuis le ' + first.label;
   return '<div style="margin:16px 24px 0;padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:16px;">' +
-    '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;"><span style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">ÉVOLUTION RÉELLE</span><span style="font:500 11.5px \'Manrope\',sans-serif;color:' + (delta >= 0 ? 'var(--acc2)' : 'var(--warn)') + ';flex-shrink:0;">' + esc(deltaLabel) + '</span></div>' +
+    '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;"><span style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">ÉVOLUTION RÉELLE</span><span style="font:500 11.5px \'Hanken Grotesk\',sans-serif;color:' + (delta >= 0 ? 'var(--acc2)' : 'var(--warn)') + ';flex-shrink:0;">' + esc(deltaLabel) + '</span></div>' +
     '<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:auto;margin-top:10px;overflow:visible;">' +
     '<defs><linearGradient id="mgGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" style="stop-color:var(--acc);stop-opacity:.5"></stop><stop offset="100%" style="stop-color:var(--acc);stop-opacity:0"></stop></linearGradient></defs>' +
     '<path d="' + area + '" fill="url(#mgGrad)"></path>' +
     '<polyline points="' + line + '" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></polyline>' +
     '</svg>' +
-    '<div style="display:flex;justify-content:space-between;margin-top:4px;"><span style="font:400 9.5px \'Manrope\',sans-serif;color:var(--ink3);">' + esc(first.label) + '</span><span style="font:400 9.5px \'Manrope\',sans-serif;color:var(--ink3);">' + esc(last.label) + '</span></div></div>';
+    '<div style="display:flex;justify-content:space-between;margin-top:4px;"><span style="font:400 9.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);">' + esc(first.label) + '</span><span style="font:400 9.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);">' + esc(last.label) + '</span></div></div>';
 }
 function tplProgress(v) {
   var dots = v.radarDots.map(function (d, i) {
     return '<circle cx="' + d.x + '" cy="' + d.y + '" r="3.5" fill="var(--acc)" style="animation:kfPop .3s ease ' + (0.9 + i * 0.06).toFixed(2) + 's both;"></circle>';
   }).join('');
   var radarLabels = v.radarDots.map(function (d, i) {
-    return '<text x="' + d.lx + '" y="' + d.ly + '" text-anchor="' + d.anchor + '" dominant-baseline="middle" style="font:500 9px \'Manrope\',sans-serif;fill:var(--ink3);">' + esc(d.label) + '</text>' +
-      '<text x="' + d.lx + '" y="' + (d.ly + 12) + '" text-anchor="' + d.anchor + '" dominant-baseline="middle" style="font:600 9.5px \'Manrope\',sans-serif;fill:var(--acc);">' + d.pct + '%</text>';
+    return '<text x="' + d.lx + '" y="' + d.ly + '" text-anchor="' + d.anchor + '" dominant-baseline="middle" style="font:500 9px \'Hanken Grotesk\',sans-serif;fill:var(--ink3);">' + esc(d.label) + '</text>' +
+      '<text x="' + d.lx + '" y="' + (d.ly + 12) + '" text-anchor="' + d.anchor + '" dominant-baseline="middle" style="font:600 9.5px \'Hanken Grotesk\',sans-serif;fill:var(--acc);">' + d.pct + '%</text>';
   }).join('');
   var poles = v.poles.map(function (p) {
     var acc = poleAccent(p.label);
     return '<div class="ledger-row" style="flex-direction:column;align-items:stretch;gap:7px;padding-left:18px;">' +
-      '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;"><span style="font:400 12.5px \'Manrope\',sans-serif;">' + esc(p.label) + '</span><span style="font:500 9.5px \'Manrope\',sans-serif;color:var(--ink3);flex-shrink:0;">' + esc(p.ratio) + ' bonnes réponses</span></div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;"><span style="font:400 12.5px \'Hanken Grotesk\',sans-serif;">' + esc(p.label) + '</span><span style="font:500 9.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);flex-shrink:0;">' + esc(p.ratio) + ' bonnes réponses</span></div>' +
       '<div style="display:flex;align-items:center;gap:10px;"><div style="flex:1;height:3px;background:var(--line);overflow:hidden;"><div style="width:' + p.pct + '%;height:3px;background:' + acc + ';transform-origin:left;animation:kfFill 1.1s cubic-bezier(.16,1,.3,1) both;"></div></div>' +
-      '<div style="width:32px;text-align:right;font:500 10.5px \'Manrope\',sans-serif;color:' + acc + ';">' + p.pct + '%</div></div></div>';
+      '<div style="width:32px;text-align:right;font:500 10.5px \'Hanken Grotesk\',sans-serif;color:' + acc + ';">' + p.pct + '%</div></div></div>';
   }).join('');
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:54px 24px 0;"><div class="folio-kicker">PROGRESSION</div>' +
     '<div class="folio-num" style="font-size:32px;margin-top:12px;"><span data-countup="' + v.mastery + '">0</span><span style="font-size:17px;"> %</span> de <span style="font-style:italic;color:var(--acc);">maîtrise</span></div>' +
-    '<div style="font:400 11.5px/1.5 \'Manrope\',sans-serif;color:var(--ink3);margin-top:10px;">Moyenne du % de bonnes réponses aux questions testées, par pôle — le registre ci-dessous détaille chaque pôle.</div></div>' +
+    '<div style="font:400 11.5px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:10px;">Moyenne du % de bonnes réponses aux questions testées, par pôle — le registre ci-dessous détaille chaque pôle.</div></div>' +
     '<div style="padding:14px 20px 0;"><svg viewBox="0 0 400 340" style="width:100%;height:auto;">' +
     '<polygon points="' + v.radarGridOuter + '" fill="none" stroke="var(--rule)" stroke-width="1"></polygon>' +
     '<polygon points="' + v.radarGridMid + '" fill="none" stroke="var(--rule)" stroke-width="1"></polygon>' +
@@ -2449,44 +2523,44 @@ function tplProfile(v) {
     '<span class="seal seal-sm" style="width:52px;height:52px;flex-shrink:0;"><span class="seal-glyph" style="font-size:19px;">' + esc((v.userName || '?').charAt(0).toUpperCase()) + '</span></span>' +
     '<div style="flex:1;min-width:0;"><div class="folio-kicker">FICHE PERSONNELLE</div>' +
     '<div class="folio-num" style="font-size:26px;margin-top:6px;">' + esc(v.userName) + '</div>' +
-    '<div style="font:400 11.5px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">Niveau ' + esc(v.levelLabel) + ' · ' + v.xp + ' XP</div></div></div>' +
+    '<div style="font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">Niveau ' + esc(v.levelLabel) + ' · ' + v.xp + ' XP</div></div></div>' +
     '<div style="margin:22px 24px 0;"><div class="folio-kicker">COMPTE</div>' +
     '<div style="display:flex;gap:8px;margin-top:10px;">' +
-    '<input data-name-input value="' + esc(nameVal) + '" placeholder="Votre prénom" maxlength="24" style="flex:1;min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:13px 15px;font:500 14px \'Manrope\',sans-serif;color:var(--ink);outline:none;box-sizing:border-box;" />' +
-    '<button data-action="renameSave" style="flex-shrink:0;border:none;border-radius:14px;padding:13px 18px;font:600 12.5px \'Manrope\',sans-serif;color:var(--on);background:var(--acc);cursor:pointer;">Valider</button></div>' +
-    '<label style="display:block;font:500 10.5px \'Manrope\',sans-serif;color:var(--ink3);margin:14px 0 8px;">DATE D\'EXAMEN</label>' +
-    '<input type="date" data-exam-date-input value="' + esc(v.examDate || '') + '" style="width:100%;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:13px 15px;font:500 14px \'Manrope\',sans-serif;color:var(--ink);outline:none;" />' +
+    '<input data-name-input value="' + esc(nameVal) + '" placeholder="Votre prénom" maxlength="24" style="flex:1;min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:13px 15px;font:500 14px \'Hanken Grotesk\',sans-serif;color:var(--ink);outline:none;box-sizing:border-box;" />' +
+    '<button data-action="renameSave" style="flex-shrink:0;border:none;border-radius:14px;padding:13px 18px;font:600 12.5px \'Hanken Grotesk\',sans-serif;color:var(--on);background:var(--acc);cursor:pointer;">Valider</button></div>' +
+    '<label style="display:block;font:500 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin:14px 0 8px;">DATE D\'EXAMEN</label>' +
+    '<input type="date" data-exam-date-input value="' + esc(v.examDate || '') + '" style="width:100%;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:13px 15px;font:500 14px \'Hanken Grotesk\',sans-serif;color:var(--ink);outline:none;" />' +
     '</div>' +
     '<div style="margin:24px 24px 0;"><div class="folio-kicker">PRÉFÉRENCES</div>' +
     '<div class="ledger" style="margin-top:4px;">' +
-    '<button data-action="toggleNotif" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Manrope\',sans-serif;">Rappel quotidien</span><span style="display:block;font:400 11px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(v.notifSub) + '</span></span>' + notifSwitch + '</button>' +
-    '<button data-action="toggleExamInstant" class="ledger-row" style="width:100%;background:none;border:none;gap:10px;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;min-width:0;"><span style="display:block;font:500 13px \'Manrope\',sans-serif;">Correction immédiate en examen blanc</span><span style="display:block;font:400 11px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(v.examInstantSub) + '</span></span>' + examInstantSwitch + '</button></div></div>' +
+    '<button data-action="toggleNotif" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Hanken Grotesk\',sans-serif;">Rappel quotidien</span><span style="display:block;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(v.notifSub) + '</span></span>' + notifSwitch + '</button>' +
+    '<button data-action="toggleExamInstant" class="ledger-row" style="width:100%;background:none;border:none;gap:10px;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;min-width:0;"><span style="display:block;font:500 13px \'Hanken Grotesk\',sans-serif;">Correction immédiate en examen blanc</span><span style="display:block;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(v.examInstantSub) + '</span></span>' + examInstantSwitch + '</button></div></div>' +
     '<div style="margin:24px 24px 0;"><div class="folio-kicker">PROGRESSION</div>' +
     '<div class="ledger" style="margin-top:4px;">' +
-    '<button data-action="startDiag" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Manrope\',sans-serif;">Refaire le diagnostic</span><span style="display:block;font:400 11px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">5 questions pour recalibrer tes révisions</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
-    '<button data-action="resetProgress" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--warn);text-align:left;padding-left:0;"><span style="flex:1;font:500 13px \'Manrope\',sans-serif;">Réinitialiser ma progression</span></button></div></div>' +
+    '<button data-action="startDiag" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Hanken Grotesk\',sans-serif;">Refaire le diagnostic</span><span style="display:block;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">5 questions pour recalibrer tes révisions</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
+    '<button data-action="resetProgress" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--warn);text-align:left;padding-left:0;"><span style="flex:1;font:500 13px \'Hanken Grotesk\',sans-serif;">Réinitialiser ma progression</span></button></div></div>' +
     (v.confirmReset ? '<div class="stagger" style="margin:16px 24px 0;background:var(--panel2);border:1px solid var(--warn);border-radius:12px;padding:16px;">' +
-      '<div style="font:500 13px \'Manrope\',sans-serif;color:var(--ink);">Tout effacer ?</div>' +
-      '<div style="font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:6px;">XP, série, révisions et diagnostic seront définitivement remis à zéro sur cet appareil.</div>' +
-      '<div style="display:flex;gap:10px;margin-top:14px;"><button data-action="resetProgressCancel" style="flex:1;background:none;border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink2);cursor:pointer;">Annuler</button>' +
-      '<button data-action="resetProgressConfirm" style="flex:1;background:var(--warn);border:none;border-radius:12px;padding:12px;font:600 12.5px \'Manrope\',sans-serif;color:var(--on);cursor:pointer;">Confirmer</button></div></div>' : '') +
+      '<div style="font:500 13px \'Hanken Grotesk\',sans-serif;color:var(--ink);">Tout effacer ?</div>' +
+      '<div style="font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:6px;">XP, série, révisions et diagnostic seront définitivement remis à zéro sur cet appareil.</div>' +
+      '<div style="display:flex;gap:10px;margin-top:14px;"><button data-action="resetProgressCancel" style="flex:1;background:none;border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);cursor:pointer;">Annuler</button>' +
+      '<button data-action="resetProgressConfirm" style="flex:1;background:var(--warn);border:none;border-radius:12px;padding:12px;font:600 12.5px \'Hanken Grotesk\',sans-serif;color:var(--on);cursor:pointer;">Confirmer</button></div></div>' : '') +
     '<div style="margin:24px 24px 0;"><div class="folio-kicker">DONNÉES</div>' +
     '<div class="ledger" style="margin-top:4px;">' +
-    '<button data-action="exportData" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Manrope\',sans-serif;">Exporter ma progression</span><span style="display:block;font:400 11px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">Télécharge un fichier de sauvegarde (.json)</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
-    '<button data-action="importDataPick" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Manrope\',sans-serif;">Importer une sauvegarde</span><span style="display:block;font:400 11px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">Restaure la progression depuis un fichier .json</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
-    '<button data-action="genAttestation" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Manrope\',sans-serif;">Récapitulatif de temps de révision</span><span style="display:block;font:400 11px \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(v.totalTimeLabel) + ' cumulées · document personnel, non certifié</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
+    '<button data-action="exportData" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Hanken Grotesk\',sans-serif;">Exporter ma progression</span><span style="display:block;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">Télécharge un fichier de sauvegarde (.json)</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
+    '<button data-action="importDataPick" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Hanken Grotesk\',sans-serif;">Importer une sauvegarde</span><span style="display:block;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">Restaure la progression depuis un fichier .json</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
+    '<button data-action="genAttestation" class="ledger-row" style="width:100%;background:none;border:none;cursor:pointer;color:var(--ink);text-align:left;padding-left:0;"><span style="flex:1;"><span style="display:block;font:500 13px \'Hanken Grotesk\',sans-serif;">Récapitulatif de temps de révision</span><span style="display:block;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(v.totalTimeLabel) + ' cumulées · document personnel, non certifié</span></span><span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
     '<input type="file" id="importFileInput" data-import-file-input accept="application/json" style="display:none" />' +
-    '</div><div style="font:400 10.5px \'Manrope\',sans-serif;color:var(--ink3);margin-top:8px;">Tout reste stocké sur cet appareil : exporte régulièrement pour ne rien perdre en cas de changement de téléphone ou de vidage du cache.</div></div>' +
+    '</div><div style="font:400 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:8px;">Tout reste stocké sur cet appareil : exporte régulièrement pour ne rien perdre en cas de changement de téléphone ou de vidage du cache.</div></div>' +
     (v.confirmImport ? '<div class="stagger" style="margin:16px 24px 0;background:var(--panel2);border:1px solid var(--acc);border-radius:12px;padding:16px;">' +
-      '<div style="font:500 13px \'Manrope\',sans-serif;color:var(--ink);">Remplacer ta progression actuelle ?</div>' +
-      '<div style="font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:6px;">Fichier importé : ' + esc(v.confirmImportSummary || '') + '. Il va remplacer toutes les données actuelles sur cet appareil.</div>' +
-      '<div style="display:flex;gap:10px;margin-top:14px;"><button data-action="importDataCancel" style="flex:1;background:none;border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Manrope\',sans-serif;color:var(--ink2);cursor:pointer;">Annuler</button>' +
-      '<button data-action="importDataConfirm" style="flex:1;background:var(--acc);border:none;border-radius:12px;padding:12px;font:600 12.5px \'Manrope\',sans-serif;color:var(--on);cursor:pointer;">Remplacer</button></div></div>' : '') +
+      '<div style="font:500 13px \'Hanken Grotesk\',sans-serif;color:var(--ink);">Remplacer ta progression actuelle ?</div>' +
+      '<div style="font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:6px;">Fichier importé : ' + esc(v.confirmImportSummary || '') + '. Il va remplacer toutes les données actuelles sur cet appareil.</div>' +
+      '<div style="display:flex;gap:10px;margin-top:14px;"><button data-action="importDataCancel" style="flex:1;background:none;border:1px solid var(--line);border-radius:12px;padding:12px;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);cursor:pointer;">Annuler</button>' +
+      '<button data-action="importDataConfirm" style="flex:1;background:var(--acc);border:none;border-radius:12px;padding:12px;font:600 12.5px \'Hanken Grotesk\',sans-serif;color:var(--on);cursor:pointer;">Remplacer</button></div></div>' : '') +
     (v.notifOn ? '<div style="margin:16px 24px 0;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;gap:12px;align-items:flex-start;">' +
       '<div style="width:9px;height:9px;border-radius:50%;background:var(--acc);margin-top:4px;animation:kfBreathe 2.6s ease-in-out infinite;"></div>' +
-      '<div><div style="font:500 12.5px \'Manrope\',sans-serif;">Dossier CGP · 19:30</div><div style="font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + v.dueCount + ' questions arrivent à échéance. Trois minutes suffisent.</div></div></div>' : '') +
-    '<div style="margin:26px 24px 0;text-align:center;font:italic 380 17px/1.5 Manrope,sans-serif;color:var(--acc);">« L\'échec c\'est l\'abandon,<br>la réussite c\'est la persévérance ! »</div>' +
-    '<div style="margin:24px 24px 0;padding-top:20px;border-top:1px solid var(--rule);font:400 11px/1.7 \'Manrope\',sans-serif;color:var(--dim);">Prototype · banque de ' + v.totalQ + ' questions et ' + v.ficheCount + ' fiches reprises de votre fichier source. La progression est enregistrée sur cet appareil.</div>' +
+      '<div><div style="font:500 12.5px \'Hanken Grotesk\',sans-serif;">Dossier CGP · 19:30</div><div style="font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + v.dueCount + ' questions arrivent à échéance. Trois minutes suffisent.</div></div></div>' : '') +
+    '<div style="margin:26px 24px 0;text-align:center;font:italic 380 17px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--acc);">« L\'échec c\'est l\'abandon,<br>la réussite c\'est la persévérance ! »</div>' +
+    '<div style="margin:24px 24px 0;padding-top:20px;border-top:1px solid var(--rule);font:400 11px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--dim);">Prototype · banque de ' + v.totalQ + ' questions et ' + v.ficheCount + ' fiches reprises de votre fichier source. La progression est enregistrée sur cet appareil.</div>' +
     '<div style="height:26px;"></div></div>';
 }
 
@@ -2531,11 +2605,11 @@ var laboState = {
 };
 
 function laboField(label, id, min, max, step, value, labelId) {
-  return '<div style="margin-top:14px;"><div style="display:flex;justify-content:space-between;gap:10px;font:500 12px \'Manrope\',sans-serif;color:var(--ink2);"><span' + (labelId ? ' id="' + labelId + '"' : '') + '>' + label + '</span><b id="' + id + 'V" style="color:var(--ink);font-family:\'Manrope\',sans-serif;font-weight:500;font-size:11.5px;white-space:nowrap;">—</b></div>' +
+  return '<div style="margin-top:14px;"><div style="display:flex;justify-content:space-between;gap:10px;font:500 12px \'Hanken Grotesk\',sans-serif;color:var(--ink2);"><span' + (labelId ? ' id="' + labelId + '"' : '') + '>' + label + '</span><b id="' + id + 'V" style="color:var(--ink);font-family:\'Hanken Grotesk\',sans-serif;font-weight:500;font-size:11.5px;white-space:nowrap;">—</b></div>' +
     '<input type="range" id="' + id + '" min="' + min + '" max="' + max + '" step="' + step + '" value="' + value + '"></div>';
 }
 function laboSeg(idA, labelA, idB, labelB, prefixLabel) {
-  return '<div style="margin-top:14px;">' + (prefixLabel ? '<div style="font:500 12px \'Manrope\',sans-serif;color:var(--ink2);margin-bottom:6px;">' + prefixLabel + '</div>' : '') +
+  return '<div style="margin-top:14px;">' + (prefixLabel ? '<div style="font:500 12px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-bottom:6px;">' + prefixLabel + '</div>' : '') +
     '<div style="display:flex;gap:8px;"><button type="button" id="' + idA + '" class="lab-seg on" style="flex:1;">' + labelA + '</button><button type="button" id="' + idB + '" class="lab-seg" style="flex:1;">' + labelB + '</button></div></div>';
 }
 function laboSeg3(a, la, b, lb, c, lc) {
@@ -2543,7 +2617,7 @@ function laboSeg3(a, la, b, lb, c, lc) {
 }
 function laboKpiRow(items) {
   var cells = items.map(function (it) {
-    return '<div style="flex:1;min-width:0;"><div style="font:500 9.5px \'Manrope\',sans-serif;letter-spacing:.08em;color:var(--ink3);">' + it.label + '</div><div id="' + it.id + '" style="font:500 15.5px \'Manrope\',sans-serif;margin-top:4px;color:' + (it.color || 'var(--ink)') + ';word-break:break-word;">—</div></div>';
+    return '<div style="flex:1;min-width:0;"><div style="font:500 9.5px \'Hanken Grotesk\',sans-serif;letter-spacing:.08em;color:var(--ink3);">' + it.label + '</div><div id="' + it.id + '" style="font:500 15.5px \'Hanken Grotesk\',sans-serif;margin-top:4px;color:' + (it.color || 'var(--ink)') + ';word-break:break-word;">—</div></div>';
   }).join('');
   return '<div style="display:flex;gap:12px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line);">' + cells + '</div>';
 }
@@ -2553,17 +2627,17 @@ function laboBar(idA, idB) {
     '<span id="' + idB + '" style="display:block;height:8px;background:var(--warn);"></span></div>';
 }
 function laboNote(id) {
-  return '<div id="' + id + '" style="font:400 11.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:12px;"></div>';
+  return '<div id="' + id + '" style="font:400 11.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:12px;"></div>';
 }
 function laboCard(tag, tagColor, icon, title, purpose, inner) {
   return '<div style="background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:16px;margin-top:14px;">' +
-    '<div style="display:inline-block;font:500 9.5px \'Manrope\',sans-serif;letter-spacing:.06em;color:' + tagColor + ';background:var(--panel2);padding:5px 10px;border-radius:999px;">' + tag + '</div>' +
-    '<div style="font:500 15px \'Manrope\',sans-serif;margin-top:12px;display:flex;align-items:center;gap:9px;"><span class="pos-ico" style="background:' + hexA(tagColor === 'var(--acc)' ? '#00E08F' : (tagColor === 'var(--warn)' ? '#FF6B6B' : (tagColor === 'var(--gold)' ? '#3DA9FC' : '#9CA3AF')), 0.14) + ';color:' + tagColor + ';">' + emo(icon, 17) + '</span>' + title + '</div>' +
-    '<div style="font:400 11.5px/1.5 \'Manrope\',sans-serif;color:var(--ink3);margin-top:4px;">' + purpose + '</div>' +
+    '<div style="display:inline-block;font:500 9.5px \'Hanken Grotesk\',sans-serif;letter-spacing:.06em;color:' + tagColor + ';background:var(--panel2);padding:5px 10px;border-radius:999px;">' + tag + '</div>' +
+    '<div style="font:500 15px \'Hanken Grotesk\',sans-serif;margin-top:12px;display:flex;align-items:center;gap:9px;"><span class="pos-ico" style="background:' + hexA(tagColor === 'var(--acc)' ? '#00E08F' : (tagColor === 'var(--warn)' ? '#FF6B6B' : (tagColor === 'var(--gold)' ? '#3DA9FC' : '#9CA3AF')), 0.14) + ';color:' + tagColor + ';">' + emo(icon, 17) + '</span>' + title + '</div>' +
+    '<div style="font:400 11.5px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:4px;">' + purpose + '</div>' +
     inner + '</div>';
 }
 function laboLine(label, value, tot) {
-  return '<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;font:400 12px \'Manrope\',sans-serif;color:' + (tot ? 'var(--ink)' : 'var(--ink2)') + ';' + (tot ? 'font-weight:600;border-top:1px solid var(--line);margin-top:4px;padding-top:10px;' : '') + '"><span>' + label + '</span><b style="font-family:\'Manrope\',sans-serif;font-weight:500;">' + value + '</b></div>';
+  return '<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;font:400 12px \'Hanken Grotesk\',sans-serif;color:' + (tot ? 'var(--ink)' : 'var(--ink2)') + ';' + (tot ? 'font-weight:600;border-top:1px solid var(--line);margin-top:4px;padding-top:10px;' : '') + '"><span>' + label + '</span><b style="font-family:\'Hanken Grotesk\',sans-serif;font-weight:500;">' + value + '</b></div>';
 }
 
 // ---- Culture générale : métiers connexes au conseil patrimonial ------------
@@ -2572,7 +2646,7 @@ function puph(section) {
 }
 var CULTURE_METIERS = [
   {
-    id: 'medecin', icon: '🩺', name: 'Médecin',
+    id: 'medecin', icon: 'stethoscope', name: 'Médecin',
     intro: 'Le médecin diagnostique, soigne et assure le suivi de ses patients. Après un tronc commun, chacun choisit sa spécialité à l\'issue d\'épreuves classantes — la médecine reconnaît en France une quarantaine de spécialités (DES), listées ci-dessous.',
     specialites: [
       { name: 'Médecine générale', desc: 'Premier point de contact avec le système de soins : suivi global, prévention, orientation vers les spécialistes. Environ un médecin sur deux en France est généraliste.', parcoursSpe: 'Internat de médecine générale, 3 ans après le 2e cycle, validé par un diplôme d\'études spécialisées (DES).', parcoursProf: 'La filière universitaire de médecine générale est encore jeune : devenir enseignant suppose un exercice clinique prolongé, une activité de recherche ou d\'enseignement, puis une qualification CNU, section médecine générale.' },
@@ -2663,7 +2737,7 @@ var CULTURE_METIERS = [
     ]
   },
   {
-    id: 'dentiste', icon: '🦷', name: 'Chirurgien-dentiste',
+    id: 'dentiste', icon: 'tooth', name: 'Chirurgien-dentiste',
     intro: 'Le chirurgien-dentiste prévient, diagnostique et traite les pathologies bucco-dentaires. Plusieurs spécialités existent, accessibles après un internat qualifiant très sélectif.',
     specialites: [
       { name: 'Omnipratique', desc: 'Dentisterie générale : soins conservateurs, détartrage, extractions, prothèses simples — la majorité des chirurgiens-dentistes exercent en omnipratique.', parcoursSpe: '6 ans d\'études d\'odontologie avec stages cliniques, sans internat qualifiant supplémentaire.', parcoursProf: 'Devenir enseignant-chercheur passe par un poste d\'assistant hospitalo-universitaire (AHU), un doctorat d\'université, puis une qualification CNU section odontologie et une nomination MCU-PH (Maître de Conférences-Praticien Hospitalier), avant, éventuellement, PU-PH.' },
@@ -2714,7 +2788,7 @@ var CULTURE_METIERS = [
     ]
   },
   {
-    id: 'opticien', icon: '👓', name: 'Opticien-lunetier',
+    id: 'opticien', icon: 'eye', name: 'Opticien-lunetier',
     intro: 'L\'opticien-lunetier conseille, mesure et équipe les patients en lunettes et lentilles. Profession accessible dès bac+2, très présente en réseau de magasins, sans filière universitaire de recherche dédiée.',
     specialites: [
       { name: 'Optique générale', desc: 'Vente et conseil, mesure de la correction, montage et ajustement des verres — le cœur du métier en magasin.', parcoursSpe: 'BTS Opticien-Lunetier (2 ans), diplôme de référence de la profession.', parcoursProf: 'Enseigner en BTS suppose, dans le public, de réussir un concours de l\'Éducation nationale (CAPET biotechnologies-santé, option optique) après plusieurs années d\'exercice ; dans le privé, un recrutement direct par l\'école sur profil d\'expérience.' },
@@ -2762,7 +2836,7 @@ var CULTURE_METIERS = [
     ]
   },
   {
-    id: 'audio', icon: '👂', name: 'Audioprothésiste',
+    id: 'audio', icon: 'ear', name: 'Audioprothésiste',
     intro: 'L\'audioprothésiste évalue la perte auditive et propose, règle puis suit l\'appareillage adapté à chaque patient. Une profession en forte croissance avec le vieillissement de la population.',
     specialites: [
       { name: 'Appareillage de l\'adulte', desc: 'Prise en charge de la perte auditive liée à l\'âge ou au bruit : bilan, choix et réglage de l\'appareil auditif.', parcoursSpe: 'Diplôme d\'État d\'audioprothésiste, formation universitaire sélective de 3 ans post-bac.', parcoursProf: 'Certaines facultés (rattachées à la médecine ou à la pharmacie) proposent des postes de Maître de Conférences en audioprothèse, accessibles avec un master, une activité de recherche et une qualification CNU.' },
@@ -2807,7 +2881,7 @@ var CULTURE_METIERS = [
     ]
   },
   {
-    id: 'avocat', icon: '⚖️', name: 'Avocat',
+    id: 'avocat', icon: 'scales', name: 'Avocat',
     intro: 'L\'avocat conseille, rédige des actes et représente ses clients devant les juridictions. La profession se spécialise fortement au fil de la carrière, par la pratique puis par une mention officielle.',
     specialites: [
       { name: 'Droit fiscal', desc: 'Optimisation et sécurisation fiscale des particuliers et entreprises, contentieux avec l\'administration fiscale.', parcoursSpe: 'Master 2 en droit fiscal, CRFPA, puis pratique en cabinet spécialisé. La mention de spécialisation « droit fiscal » s\'obtient après plusieurs années d\'exercice et un examen dédié devant le Conseil National des Barreaux.', parcoursProf: 'Devenir professeur des universités en droit fiscal suppose un doctorat, la réussite du concours national d\'agrégation de droit (privé ou public selon la section), puis un poste de Professeur des Universités — une carrière distincte de l\'exercice en cabinet.' },
@@ -2852,7 +2926,7 @@ var CULTURE_METIERS = [
     ]
   },
   {
-    id: 'compta', icon: '🧮', name: 'Expert-comptable et comptable',
+    id: 'compta', icon: 'calculator', name: 'Expert-comptable et comptable',
     intro: 'L\'expert-comptable et le comptable tiennent, contrôlent et analysent les comptes des entreprises et conseillent leurs dirigeants. Le parcours vers l\'expertise comptable est long et très structuré.',
     specialites: [
       { name: 'Comptabilité générale et tenue des comptes', desc: 'Saisie, contrôle et présentation des comptes annuels d\'une entreprise ou d\'une association.', parcoursSpe: 'BTS Comptabilité-Gestion ou DCG (Diplôme de Comptabilité et de Gestion), exercice en cabinet ou en entreprise.', parcoursProf: 'Enseigner en BTS/DCG en lycée ou en classe préparatoire suppose de réussir l\'agrégation d\'économie-gestion, un concours national de l\'Éducation nationale.' },
@@ -2896,7 +2970,7 @@ var CULTURE_METIERS = [
     ]
   },
   {
-    id: 'notaire', icon: '📜', name: 'Notaire',
+    id: 'notaire', icon: 'scroll', name: 'Notaire',
     intro: 'Le notaire authentifie les actes juridiques (ventes immobilières, successions, contrats de mariage) et sécurise les opérations les plus engageantes de la vie des particuliers et des entreprises.',
     specialites: [
       { name: 'Droit de la famille et des successions', desc: 'Contrats de mariage, donations, règlement des successions — le cœur historique du métier de notaire.', parcoursSpe: 'Master 2 en droit notarial, stage de 2 ans comme notaire assistant/salarié.', parcoursProf: 'Un notaire expérimenté peut devenir maître de conférences associé en droit notarial dans une université partenaire de l\'INFN, en parallèle de son exercice.' },
@@ -2939,7 +3013,7 @@ var CULTURE_METIERS = [
     ]
   },
   {
-    id: 'marchand', icon: '🏗️', name: 'Marchand de biens',
+    id: 'marchand', icon: 'building', name: 'Marchand de biens',
     intro: 'Le marchand de biens achète des biens immobiliers pour les revendre, souvent après rénovation ou division, en réalisant une marge sur l\'opération. C\'est une activité commerciale non réglementée, sans ordre professionnel.',
     specialites: [
       { name: 'Achat-rénovation-revente résidentiel', desc: 'Acquisition d\'un logement à rénover, travaux, puis revente avec une marge sur la plus-value créée.', parcoursSpe: 'Aucun diplôme obligatoire ; connaissances en immobilier, travaux et financement souvent acquises par l\'expérience ou une formation courte.', parcoursProf: 'Il n\'existe pas de statut de professeur ou de filière universitaire dédiée ; la transmission passe par le compagnonnage ou des formations en école de commerce/immobilier.' },
@@ -2982,7 +3056,7 @@ var CULTURE_METIERS = [
     ]
   },
   {
-    id: 'ingenierie_patrimoniale', icon: '🧭', name: 'Ingénierie patrimoniale',
+    id: 'ingenierie_patrimoniale', icon: 'compass', name: 'Ingénierie patrimoniale',
     intro: 'Le conseiller en ingénierie patrimoniale structure, protège et développe le patrimoine de ses clients en croisant droit, fiscalité et finance. C\'est souvent lui qui répond à la question « puis-je investir la trésorerie de mon cabinet comme je veux ? » : chaque statut professionnel (SEL, SCP, société commerciale…) a ses propres règles, et ce métier consiste précisément à les connaître pour proposer la structuration adaptée (holding, contrat de capitalisation, pacte Dutreil…).',
     specialites: [
       { name: 'Conseiller en Gestion de Patrimoine (CGP) indépendant', desc: 'Accompagne des particuliers et des professionnels indépendants sur l\'ensemble de leur patrimoine : épargne, assurance-vie, immobilier, retraite, fiscalité. Statut d\'intermédiaire financier (CIF, IOBSP, IAS) inscrit à l\'ORIAS, rémunéré par honoraires et/ou rétrocessions de commissions.', parcoursSpe: 'Bac+5 en gestion de patrimoine, banque, finance ou droit (Master 225 Dauphine, AUREP, DU Gestion de patrimoine…), puis obtention des certifications professionnelles obligatoires (CIF, IOBSP, IAS) et inscription à l\'ORIAS avant toute installation.', parcoursProf: 'Devenir formateur ou intervenant dans un master de gestion de patrimoine suppose généralement une expérience significative de terrain, complétée parfois par un doctorat pour une carrière académique à temps plein.' },
@@ -3023,7 +3097,7 @@ var CULTURE_METIERS = [
   }
 ];
 var FORMULES = [
-  { id: 'per_entree', icon: '🧮', pole: 'Les enveloppes', title: 'PER — gain fiscal à l\'entrée',
+  { id: 'per_entree', icon: 'calculator', pole: 'Les enveloppes', title: 'PER — gain fiscal à l\'entrée',
     formula: 'Économie d\'impôt = Versement déductible × TMI',
     steps: [
       'Vérifier le plafond de déduction disponible (10 % des revenus professionnels, plafonné à 8 PASS, ou 10 % du PASS pour un salarié si plus favorable).',
@@ -3033,7 +3107,7 @@ var FORMULES = [
     example: { q: 'Un client au TMI de 30 % verse 8 000 € sur son PER, dans la limite de son plafond.', calc: '8 000 € × 30 %', result: '2 400 € d\'économie d\'impôt immédiate' },
     piege: 'Ce n\'est pas un gain définitif : à la sortie, le capital correspondant aux versements déduits est réintégré au barème de l\'IR. Le PER déplace l\'imposition dans le temps, il ne l\'efface pas.',
     theory: 'th_per' },
-  { id: 'per_sortie', icon: '📤', pole: 'Les enveloppes', title: 'PER — fiscalité de sortie en capital',
+  { id: 'per_sortie', icon: 'send', pole: 'Les enveloppes', title: 'PER — fiscalité de sortie en capital',
     formula: 'Versements déduits → barème de l\'IR  ·  Plus-value → PFU 30 % (ou barème sur option)',
     steps: [
       'Distinguer, dans le capital sorti, la part issue de versements déduits à l\'entrée et la part de plus-value générée.',
@@ -3043,7 +3117,7 @@ var FORMULES = [
     example: { q: 'Un client sort en capital 50 000 € de PER (40 000 € de versements déduits, 10 000 € de plus-value), TMI 30 %.', calc: '(40 000 × 30 %) + (10 000 × 30 %)', result: '12 000 € + 3 000 € = 15 000 € d\'impôt total' },
     piege: 'Si les versements n\'ont PAS été déduits à l\'entrée (option du client), le capital correspondant sort sans impôt — seule la plus-value reste taxée. Vérifier toujours quelle option a été choisie à l\'entrée.',
     theory: 'th_per' },
-  { id: 'av_avant8', icon: '📅', pole: 'Les enveloppes', title: 'Assurance-vie — rachat avant 8 ans',
+  { id: 'av_avant8', icon: 'calendar', pole: 'Les enveloppes', title: 'Assurance-vie — rachat avant 8 ans',
     formula: 'Impôt sur les gains rachetés = Gains × 30 % (PFU) — ou option barème + PS 17,2 %',
     steps: [
       'Isoler la quote-part de gains dans le rachat : Gains rachetés = Montant racheté × (gains totaux du contrat ÷ valeur totale du contrat).',
@@ -3053,7 +3127,7 @@ var FORMULES = [
     example: { q: 'Un contrat de 6 ans a une valeur de rachat de 45 000 € pour 35 000 € de versements. Rachat total.', calc: '(45 000 − 35 000) × 30 %', result: '10 000 € de gains × 30 % = 3 000 € d\'impôt' },
     piege: 'Erreur fréquente : appliquer l\'abattement de 4 600 €/9 200 € réservé aux contrats de plus de 8 ans. Avant 8 ans, cet abattement ne joue jamais.',
     theory: 'th_av' },
-  { id: 'av_apres8', icon: '🎉', pole: 'Les enveloppes', title: 'Assurance-vie — rachat après 8 ans',
+  { id: 'av_apres8', icon: 'trophy', pole: 'Les enveloppes', title: 'Assurance-vie — rachat après 8 ans',
     formula: 'IR = (Gains − Abattement) × 7,5 % (ou 12,8 % au-delà de 150 000 € de versements nets)  ·  PS = Gains × 17,2 % (sans abattement)',
     steps: [
       'Appliquer l\'abattement annuel : 4 600 € pour une personne seule, 9 200 € pour un couple marié/pacsé.',
@@ -3063,7 +3137,7 @@ var FORMULES = [
     example: { q: 'Contrat de plus de 8 ans racheté : 22 000 € de gains, personne seule.', calc: 'IR : (22 000 − 4 600) × 7,5 %  ·  PS : 22 000 × 17,2 %', result: '1 305 € d\'IR + 3 784 € de PS = 5 089 € au total' },
     piege: 'L\'abattement de 4 600 €/9 200 € ne joue QUE sur l\'assiette de l\'impôt sur le revenu, jamais sur celle des prélèvements sociaux — une confusion très fréquente.',
     theory: 'th_av' },
-  { id: 'doubler_capital', icon: '📈', pole: 'Culture financière', title: 'Doubler son capital (intérêts composés)',
+  { id: 'doubler_capital', icon: 'trending-up', pole: 'Culture financière', title: 'Doubler son capital (intérêts composés)',
     formula: 'Capital final = Capital initial × (1 + taux)^durée  —  Raccourci : Durée pour doubler ≈ 72 ÷ taux (en %)',
     steps: [
       'Pour un calcul exact : élever (1 + taux) à la puissance du nombre d\'années, puis multiplier par le capital initial.',
@@ -3073,7 +3147,7 @@ var FORMULES = [
     example: { q: 'Un capital placé à 6 % par an : en combien de temps double-t-il environ ?', calc: '72 ÷ 6', result: '≈ 12 ans (le calcul exact donne 11,9 ans — la règle de 72 est une excellente approximation)' },
     piege: 'La règle de 72 est une approximation, d\'autant plus fiable que le taux est compris entre 4 % et 10 % environ. Pour un taux très élevé ou très faible, préférer le calcul exact avec l\'exposant.',
     theory: 'th_mc_interets' },
-  { id: 'pvimmo_duree', icon: '🏠', pole: 'Supports & actifs', title: 'Plus-value immobilière — abattement pour durée',
+  { id: 'pvimmo_duree', icon: 'home', pole: 'Supports & actifs', title: 'Plus-value immobilière — abattement pour durée',
     formula: 'Abattement IR : 6 %/an de la 6e à la 21e année puis 4 % la 22e (exonération à 22 ans)  ·  Abattement PS : 1,65 %/an de la 6e à la 21e, 1,60 % la 22e, puis 9 %/an jusqu\'à la 30e (exonération à 30 ans)',
     steps: [
       'Calculer la plus-value brute : prix de vente − prix d\'acquisition (corrigé des frais et travaux justifiés).',
@@ -3083,7 +3157,7 @@ var FORMULES = [
     example: { q: 'Un bien détenu 20 ans dégage une plus-value brute de 100 000 €. Quel abattement d\'IR ?', calc: '(20 − 5) × 6 %', result: '90 % d\'abattement d\'IR, soit 10 000 € de plus-value imposable à l\'IR (19 %)' },
     piege: 'Les deux abattements (IR et PS) ne suivent pas le même rythme ni la même durée totale : un bien exonéré d\'IR à 22 ans reste partiellement soumis aux prélèvements sociaux jusqu\'à 30 ans.',
     theory: 'th_pvimmo_duree' },
-  { id: 'succession_usufruit', icon: '👪', pole: 'Fiscalité & transmission', title: 'Succession/donation — abattements et usufruit',
+  { id: 'succession_usufruit', icon: 'family', pole: 'Fiscalité & transmission', title: 'Succession/donation — abattements et usufruit',
     formula: 'Droits = (Part nette taxable − Abattement) × Barème progressif (art. 777/779 CGI)  ·  Valeur usufruit/nue-propriété = Valeur pleine propriété × barème de l\'âge (art. 669 CGI)',
     steps: [
       'Déterminer la part nette taxable de chaque héritier ou donataire.',
@@ -3094,7 +3168,7 @@ var FORMULES = [
     example: { q: 'Un enfant reçoit une donation de 150 000 € de son parent, sans abattement utilisé auparavant.', calc: '150 000 − 100 000 = 50 000 € taxable, puis barème par tranches', result: 'Abattement de 100 000 € ; seuls les 50 000 € restants sont soumis au barème progressif des droits de donation' },
     piege: 'Le barème des droits de succession/donation est progressif PAR TRANCHES, comme l\'IR : une erreur fréquente est d\'appliquer le taux de la tranche la plus haute à la totalité de la part taxable.',
     theory: 'th_succession' },
-  { id: 'duration_oblig', icon: '📉', pole: 'Culture financière', title: 'Duration obligataire — sensibilité prix/taux',
+  { id: 'duration_oblig', icon: 'trending_down', pole: 'Culture financière', title: 'Duration obligataire — sensibilité prix/taux',
     formula: 'Variation de prix (%) ≈ − Duration × Variation de taux (en points)',
     steps: [
       'Identifier la duration de l\'obligation ou du fonds obligataire.',
@@ -3104,7 +3178,7 @@ var FORMULES = [
     example: { q: 'Une obligation de duration 7 subit une hausse de taux de 1 point.', calc: '−7 × 1', result: '≈ −7 % de variation de prix' },
     piege: 'La duration mesure une sensibilité approximative, surtout fiable pour de petites variations de taux ; pour un choc de taux important, l\'effet de convexité rend l\'approximation moins précise.',
     theory: 'th_mc_oblig' },
-  { id: 'ltv_lombard', icon: '⚖️', pole: 'Financement & levier', title: 'Crédit Lombard/hypothécaire — LTV et appel de marge',
+  { id: 'ltv_lombard', icon: 'scales', pole: 'Financement & levier', title: 'Crédit Lombard/hypothécaire — LTV et appel de marge',
     formula: 'Montant empruntable = Valeur de l\'actif nanti × Quotité (LTV)  ·  Nouveau LTV = Encours du crédit ÷ Nouvelle valeur de l\'actif',
     steps: [
       'Déterminer la quotité de financement (LTV) accordée selon la nature de l\'actif nanti (plus il est volatil, plus la quotité est prudente).',
@@ -3114,7 +3188,7 @@ var FORMULES = [
     example: { q: 'Portefeuille de 1 000 000 €, LTV initial 50 % (500 000 € emprunté). Le portefeuille chute à 700 000 €.', calc: '500 000 ÷ 700 000', result: '≈ 71,4 % de nouveau LTV — appel de marge probable si le seuil contractuel est, par exemple, de 70 %' },
     piege: 'Ne jamais emprunter au maximum du LTV autorisé : cela réduit d\'autant la marge de sécurité avant un appel de marge en cas de baisse du marché.',
     theory: 'th_lombard' },
-  { id: 'ir_escalier', icon: '🪜', pole: 'Fiscalité & transmission', title: 'Barème progressif de l\'IR — calcul par tranches',
+  { id: 'ir_escalier', icon: 'stairs', pole: 'Fiscalité & transmission', title: 'Barème progressif de l\'IR — calcul par tranches',
     formula: 'Impôt = Σ (Revenu de chaque tranche × Taux de la tranche) — jamais Revenu total × Taux marginal',
     steps: [
       'Répartir le revenu imposable entre les tranches du barème en vigueur (0 %, 11 %, 30 %, 41 %, 45 %).',
@@ -3124,7 +3198,7 @@ var FORMULES = [
     example: { q: 'Revenu imposable de 35 000 € pour une part (barème : 0 % jusqu\'à 11 294 €, 11 % jusqu\'à 28 797 €, puis 30 %).', calc: '(28 797 − 11 294) × 11 % + (35 000 − 28 797) × 30 %', result: '≈ 1 925 € + 1 861 € ≈ 3 786 € d\'impôt (TMI 30 %, mais taux moyen réel ≈ 10,8 %)' },
     piege: 'Confondre le Taux Marginal d\'Imposition (TMI, qui ne s\'applique qu\'à la dernière tranche) avec le taux moyen réellement supporté sur l\'ensemble du revenu — une confusion extrêmement fréquente.',
     theory: 'th_ir_escalier' },
-  { id: 'pea_5ans', icon: '📊', pole: 'Les enveloppes', title: 'PEA — fiscalité avant/après 5 ans',
+  { id: 'pea_5ans', icon: 'chart', pole: 'Les enveloppes', title: 'PEA — fiscalité avant/après 5 ans',
     formula: 'Avant 5 ans : retrait = clôture, gains taxés au PFU 30 %  ·  Après 5 ans : gains exonérés d\'IR, seuls les 17,2 % de PS restent dus',
     steps: [
       'Vérifier l\'ancienneté du plan depuis son OUVERTURE (premier versement), pas depuis chaque versement.',
@@ -3134,7 +3208,7 @@ var FORMULES = [
     example: { q: 'Un PEA ouvert il y a 7 ans affiche 20 000 € de gains. Retrait partiel.', calc: '20 000 × 17,2 %', result: '3 440 € de prélèvements sociaux dus, aucun impôt sur le revenu' },
     piege: 'L\'ancienneté se compte depuis la date d\'OUVERTURE du plan, pas depuis chaque versement complémentaire — une règle identique à celle de l\'assurance-vie.',
     theory: 'th_bourse' },
-  { id: 'is_bareme', icon: '🏢', pole: 'Entreprise & ingénierie', title: 'IS — barème à taux réduit',
+  { id: 'is_bareme', icon: 'building', pole: 'Entreprise & ingénierie', title: 'IS — barème à taux réduit',
     formula: 'IS = (Bénéfice jusqu\'à 42 500 € × 15 %) + (Bénéfice au-delà × 25 %)',
     steps: [
       'Vérifier l\'éligibilité au taux réduit de 15 % (PME répondant à des conditions de chiffre d\'affaires et de détention du capital).',
@@ -3166,9 +3240,9 @@ function tplCulture(v) {
     '<div style="padding:58px 24px 22px;"><button data-action="goBack" class="btn-back hv-a" style="color:' + acc + ';"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Fiches</button>' +
     '<div style="display:flex;align-items:center;gap:14px;margin-top:16px;">' +
     '<span class="pos-ico" style="width:50px;height:50px;border-radius:16px;background:' + hexA('#3DA9FC', 0.18) + ';border:1px solid ' + hexA('#3DA9FC', 0.4) + ';color:' + acc + ';">' + icoSvg('book', 22) + '</span>' +
-    '<div><div style="font:300 28px/1.1 Manrope,sans-serif;letter-spacing:-.02em;">Culture générale</div>' +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">' + v.cultureTestedCount + '/' + CULTURE_METIERS.length + ' TESTÉS · MAÎTRISE ' + v.cultureOverallPct + '%</div></div></div>' +
-    '<div style="font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:14px;">Les professions que tout CGP croise chez ses clients — utile pour comprendre leur situation patrimoniale. Chiffres indicatifs, très variables selon l\'expérience, la zone et la structure d\'exercice.</div></div></div>' +
+    '<div><div style="font:300 28px/1.1 \'Fraunces\',sans-serif;letter-spacing:-.02em;">Culture générale</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:6px;">' + v.cultureTestedCount + '/' + CULTURE_METIERS.length + ' TESTÉS · MAÎTRISE ' + v.cultureOverallPct + '%</div></div></div>' +
+    '<div style="font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:14px;">Les professions que tout CGP croise chez ses clients — utile pour comprendre leur situation patrimoniale. Chiffres indicatifs, très variables selon l\'expérience, la zone et la structure d\'exercice.</div></div></div>' +
     '<div style="margin:6px 24px 0;display:flex;flex-direction:column;gap:9px;">' + cards + '</div>' +
     '<div style="height:26px;"></div></div>';
 }
@@ -3180,21 +3254,21 @@ function tplCultureDetail(v) {
   var toc = m.specialites.map(function (s, i) {
     var seen = !!v.cultureSpecSeenAll[m.id + '#' + i];
     var col = seen ? acc : acc;
-    return '<button data-action="cultureJump" data-i="' + i + '" style="flex-shrink:0;width:30px;height:30px;border-radius:50%;background:' + hexA(col, seen ? 0.28 : 0.14) + ';border:1px solid ' + hexA(col, 0.4) + ';color:' + col + ';font:500 11px \'Manrope\',sans-serif;cursor:pointer;">' + (seen ? icoSvg('check', 12) : (i + 1)) + '</button>';
+    return '<button data-action="cultureJump" data-i="' + i + '" style="flex-shrink:0;width:30px;height:30px;border-radius:50%;background:' + hexA(col, seen ? 0.28 : 0.14) + ';border:1px solid ' + hexA(col, 0.4) + ';color:' + col + ';font:500 11px \'Hanken Grotesk\',sans-serif;cursor:pointer;">' + (seen ? icoSvg('check', 12) : (i + 1)) + '</button>';
   }).join('');
   var secs = m.specialites.map(function (s, i) {
     var open = v.cultureSecOpen === i;
     var seen = !!v.cultureSpecSeenAll[m.id + '#' + i];
     if (seen) specSeenCount++;
     return '<div id="csec-' + i + '" style="margin-top:12px;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--panel);">' +
-      '<button data-action="cultureSecToggle" data-i="' + i + '" style="width:100%;background:none;border:none;padding:14px 16px;display:flex;align-items:center;gap:12px;cursor:pointer;color:' + acc + ';font:500 10px \'Manrope\',sans-serif;letter-spacing:.12em;text-align:left;">' +
-      '<span style="flex-shrink:0;width:22px;height:22px;border-radius:50%;background:' + (seen ? acc : hexA(acc, 0.16)) + ';border:1px solid ' + hexA(acc, 0.4) + ';display:flex;align-items:center;justify-content:center;font:500 10px \'Manrope\',sans-serif;color:' + (seen ? 'var(--on)' : acc) + ';">' + (seen ? icoSvg('check', 12) : (i + 1)) + '</span>' +
-      '<span style="flex:1;text-transform:none;letter-spacing:0;font:500 13px \'Manrope\',sans-serif;color:var(--ink);">' + esc(s.name) + '</span>' +
+      '<button data-action="cultureSecToggle" data-i="' + i + '" style="width:100%;background:none;border:none;padding:14px 16px;display:flex;align-items:center;gap:12px;cursor:pointer;color:' + acc + ';font:500 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;text-align:left;">' +
+      '<span style="flex-shrink:0;width:22px;height:22px;border-radius:50%;background:' + (seen ? acc : hexA(acc, 0.16)) + ';border:1px solid ' + hexA(acc, 0.4) + ';display:flex;align-items:center;justify-content:center;font:500 10px \'Hanken Grotesk\',sans-serif;color:' + (seen ? 'var(--on)' : acc) + ';">' + (seen ? icoSvg('check', 12) : (i + 1)) + '</span>' +
+      '<span style="flex:1;text-transform:none;letter-spacing:0;font:500 13px \'Hanken Grotesk\',sans-serif;color:var(--ink);">' + esc(s.name) + '</span>' +
       '<span style="flex-shrink:0;transition:transform .25s;transform:rotate(' + (open ? '90deg' : '0deg') + ');">&rsaquo;</span></button>' +
       (open ? '<div style="padding:0 16px 16px;display:flex;flex-direction:column;gap:10px;">' +
-        '<div><div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:' + acc + ';">EN QUOI ÇA CONSISTE</div><div style="font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(s.desc) + '</div></div>' +
-        '<div><div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:' + acc + ';">PARCOURS POUR SE SPÉCIALISER</div><div style="font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(s.parcoursSpe) + '</div></div>' +
-        '<div><div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:' + acc + ';">DEVENIR ENSEIGNANT / PROFESSEUR</div><div style="font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(s.parcoursProf) + '</div></div>' +
+        '<div><div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:' + acc + ';">EN QUOI ÇA CONSISTE</div><div style="font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(s.desc) + '</div></div>' +
+        '<div><div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:' + acc + ';">PARCOURS POUR SE SPÉCIALISER</div><div style="font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(s.parcoursSpe) + '</div></div>' +
+        '<div><div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:' + acc + ';">DEVENIR ENSEIGNANT / PROFESSEUR</div><div style="font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(s.parcoursProf) + '</div></div>' +
         '</div>' : '') + '</div>';
   }).join('');
   var etabs = m.etablissements.map(function (e) { return '<li style="margin-top:4px;">' + esc(e) + '</li>'; }).join('');
@@ -3203,26 +3277,26 @@ function tplCultureDetail(v) {
   var allSpecSeen = specSeenCount >= m.specialites.length;
   var testBtnLabel = tested ? 'Retester ce métier · meilleur score ' + best + '/' + m.quiz.length : 'Tester ce métier · ' + m.quiz.length + ' questions';
   var completionBar = '<div style="margin:16px 24px 0;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:11px 13px;flex-wrap:wrap;">' +
-    '<span style="font:500 11.5px \'Manrope\',sans-serif;color:' + (allSpecSeen ? 'var(--acc2)' : 'var(--ink2)') + ';">' + (allSpecSeen ? icoSvg('check', 12) : specSeenCount + '/' + m.specialites.length) + ' spécialités consultées</span>' +
+    '<span style="font:500 11.5px \'Hanken Grotesk\',sans-serif;color:' + (allSpecSeen ? 'var(--acc2)' : 'var(--ink2)') + ';">' + (allSpecSeen ? icoSvg('check', 12) : specSeenCount + '/' + m.specialites.length) + ' spécialités consultées</span>' +
     '<span style="width:1px;height:12px;background:var(--line);"></span>' +
-    '<span style="font:500 11.5px \'Manrope\',sans-serif;color:' + (tested ? 'var(--acc2)' : 'var(--ink2)') + ';">' + (tested ? icoSvg('check', 12) + ' testé · ' + best + '/' + m.quiz.length : 'test à faire') + '</span>' +
-    (allSpecSeen && tested ? '<span style="margin-left:auto;font:600 10.5px \'Manrope\',sans-serif;color:var(--acc2);">MÉTIER EXPLORÉ</span>' : '') + '</div>';
+    '<span style="font:500 11.5px \'Hanken Grotesk\',sans-serif;color:' + (tested ? 'var(--acc2)' : 'var(--ink2)') + ';">' + (tested ? icoSvg('check', 12) + ' testé · ' + best + '/' + m.quiz.length : 'test à faire') + '</span>' +
+    (allSpecSeen && tested ? '<span style="margin-left:auto;font:600 10.5px \'Hanken Grotesk\',sans-serif;color:var(--acc2);">MÉTIER EXPLORÉ</span>' : '') + '</div>';
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:32px 26px 22px;background:linear-gradient(160deg,' + hexA(acc, 0.2) + ',transparent 70%);">' +
     '<button data-action="goBack" class="btn-back hv-a" style="color:' + acc + ';"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Métiers</button>' +
     '<div style="display:flex;align-items:center;gap:14px;margin-top:16px;">' +
     '<span style="flex-shrink:0;width:52px;height:52px;border-radius:16px;background:' + hexA(acc, 0.18) + ';border:1px solid ' + hexA(acc, 0.4) + ';display:flex;align-items:center;justify-content:center;color:' + acc + ';">' + emo(m.icon, 22) + '</span>' +
-    '<div style="flex:1;min-width:0;"><div style="display:flex;justify-content:space-between;align-items:center;font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);"><div>CULTURE GÉNÉRALE</div><div style="color:' + acc + ';">' + m.specialites.length + ' SPÉ.</div></div>' +
-    '<div style="font:300 26px/1.15 Manrope,sans-serif;letter-spacing:-.02em;margin-top:6px;">' + esc(m.name) + '</div></div></div>' +
-    '<div style="font:400 12.5px/1.65 \'Manrope\',sans-serif;color:var(--ink2);margin-top:14px;">' + esc(m.intro) + '</div>' +
+    '<div style="flex:1;min-width:0;"><div style="display:flex;justify-content:space-between;align-items:center;font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);"><div>CULTURE GÉNÉRALE</div><div style="color:' + acc + ';">' + m.specialites.length + ' SPÉ.</div></div>' +
+    '<div style="font:300 26px/1.15 \'Fraunces\',sans-serif;letter-spacing:-.02em;margin-top:6px;">' + esc(m.name) + '</div></div></div>' +
+    '<div style="font:400 12.5px/1.65 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:14px;">' + esc(m.intro) + '</div>' +
     '<div style="margin-top:16px;display:flex;gap:8px;overflow-x:auto;padding-bottom:2px;">' + toc + '</div></div>' +
     completionBar +
-    '<div style="padding:6px 24px 0;"><div style="margin-top:16px;font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">SPÉCIALITÉS DÉTAILLÉES</div>' + secs + '</div>' +
-    '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">ÉTABLISSEMENTS (EXEMPLES CONNUS)</div>' +
-    '<ul style="margin:8px 0 0;padding-left:20px;font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);">' + etabs + '</ul></div>' +
-    '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">RÉMUNÉRATION INDICATIVE</div><div style="font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:6px;">' + esc(m.remuneration) + '</div></div>' +
-    '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">STATUT JURIDIQUE USUEL</div><div style="font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:6px;">' + esc(m.statut) + '</div></div>' +
-    (m.investLimites ? '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">LIMITES D\'INVESTISSEMENT PROFESSIONNEL</div><div style="font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:6px;">' + esc(m.investLimites) + '</div></div>' : '') +
+    '<div style="padding:6px 24px 0;"><div style="margin-top:16px;font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">SPÉCIALITÉS DÉTAILLÉES</div>' + secs + '</div>' +
+    '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">ÉTABLISSEMENTS (EXEMPLES CONNUS)</div>' +
+    '<ul style="margin:8px 0 0;padding-left:20px;font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + etabs + '</ul></div>' +
+    '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">RÉMUNÉRATION INDICATIVE</div><div style="font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:6px;">' + esc(m.remuneration) + '</div></div>' +
+    '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">STATUT JURIDIQUE USUEL</div><div style="font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:6px;">' + esc(m.statut) + '</div></div>' +
+    (m.investLimites ? '<div style="margin:24px 24px 0;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">LIMITES D\'INVESTISSEMENT PROFESSIONNEL</div><div style="font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:6px;">' + esc(m.investLimites) + '</div></div>' : '') +
     '<div style="padding:26px 24px 30px;"><button data-action="startCultureTest" data-id="' + esc(m.id) + '" class="btn-cta" style="width:100%;">' + testBtnLabel + '</button></div>' +
     '<div style="height:10px;"></div></div>';
 }
@@ -3235,9 +3309,9 @@ function tplCultureTest(v) {
     return '<div style="flex:1;overflow:auto;min-height:0;display:flex;flex-direction:column;padding:58px 24px 0;">' +
       '<button data-action="goBack" class="btn-back hv-a" style="align-self:flex-start;"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>' + esc(m.name) + '</button>' +
       '<div style="background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:24px;text-align:center;margin-top:24px;">' +
-      '<div style="font:400 12px \'Manrope\',sans-serif;color:var(--ink2);">Terminé !</div>' +
-      '<div style="font:300 46px Manrope,sans-serif;margin-top:8px;">' + v.cultureTestScore + ' / ' + total + '</div>' +
-      '<div style="font:400 12.5px \'Manrope\',sans-serif;color:var(--ink2);margin-top:6px;">' + (pct >= 80 ? 'Excellent — culture générale solide.' : pct >= 50 ? 'Bien, quelques révisions possibles.' : 'À revoir — relis la fiche du métier.') + '</div>' +
+      '<div style="font:400 12px \'Hanken Grotesk\',sans-serif;color:var(--ink2);">Terminé !</div>' +
+      '<div style="font:300 46px \'Fraunces\',sans-serif;margin-top:8px;">' + v.cultureTestScore + ' / ' + total + '</div>' +
+      '<div style="font:400 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:6px;">' + (pct >= 80 ? 'Excellent — culture générale solide.' : pct >= 50 ? 'Bien, quelques révisions possibles.' : 'À revoir — relis la fiche du métier.') + '</div>' +
       '<button data-action="goBack" class="btn-cta-sm" style="margin-top:16px;">Retour au métier →</button></div></div>';
   }
   var q = v.cultureTestSet[idx];
@@ -3249,14 +3323,14 @@ function tplCultureTest(v) {
       if (isCorrect) { bg = hexA('#00E08F', 0.16); bd = '#00E08F'; col = '#00E08F'; }
       else if (isPick) { bg = hexA('#FF6B6B', 0.16); bd = '#FF6B6B'; col = '#FF6B6B'; }
     }
-    return '<button ' + (answered ? '' : 'data-action="cultureTestPick" data-i="' + i + '"') + ' style="width:100%;text-align:left;background:' + bg + ';border:1px solid ' + bd + ';border-radius:14px;padding:13px 14px;font:400 13px/1.5 \'Manrope\',sans-serif;color:' + col + ';cursor:' + (answered ? 'default' : 'pointer') + ';margin-top:8px;">' + esc(o) + '</button>';
+    return '<button ' + (answered ? '' : 'data-action="cultureTestPick" data-i="' + i + '"') + ' style="width:100%;text-align:left;background:' + bg + ';border:1px solid ' + bd + ';border-radius:14px;padding:13px 14px;font:400 13px/1.5 \'Hanken Grotesk\',sans-serif;color:' + col + ';cursor:' + (answered ? 'default' : 'pointer') + ';margin-top:8px;">' + esc(o) + '</button>';
   }).join('');
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:58px 24px 0;"><button data-action="goBack" class="btn-back hv-a"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>' + esc(m.name) + '</button>' +
-    '<div style="font:500 10.5px \'Manrope\',sans-serif;color:var(--ink3);margin-top:16px;">Question ' + (idx + 1) + ' / ' + total + ' · Score ' + v.cultureTestScore + '</div>' +
-    '<div style="font:300 21px/1.4 Manrope,sans-serif;margin-top:10px;">' + esc(q.q) + '</div></div>' +
+    '<div style="font:500 10.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:16px;">Question ' + (idx + 1) + ' / ' + total + ' · Score ' + v.cultureTestScore + '</div>' +
+    '<div style="font:300 21px/1.4 \'Hanken Grotesk\',sans-serif;margin-top:10px;">' + esc(q.q) + '</div></div>' +
     '<div style="margin:16px 24px 0;">' + opts + '</div>' +
-    (answered ? '<div style="margin:16px 24px 0;padding:13px 14px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;display:flex;gap:8px;align-items:flex-start;font:400 12px/1.6 \'Manrope\',sans-serif;color:var(--ink2);"><span style="flex-shrink:0;color:var(--info);">' + icoSvg('bulb', 14) + '</span><span>' + esc(q.explain) + '</span></div>' +
+    (answered ? '<div style="margin:16px 24px 0;padding:13px 14px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;display:flex;gap:8px;align-items:flex-start;font:400 12px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);"><span style="flex-shrink:0;color:var(--info);">' + icoSvg('bulb', 14) + '</span><span>' + esc(q.explain) + '</span></div>' +
       '<div style="padding:20px 24px 30px;"><button data-action="cultureTestNext" class="btn-cta" style="width:100%;">' + (idx + 1 >= total ? 'Voir le résultat →' : 'Question suivante →') + '</button></div>' : '<div style="height:20px;"></div>') +
     '</div>';
 }
@@ -3264,7 +3338,7 @@ function tplCultureTest(v) {
 function tplFormulas(v) {
   var toc = v.formulas.map(function (f, i) {
     var col = poleAccent(f.pole);
-    return '<button data-action="formulaJump" data-i="' + i + '" style="flex-shrink:0;width:30px;height:30px;border-radius:50%;background:' + hexA(col, f.seen ? 0.28 : 0.14) + ';border:1px solid ' + hexA(col, 0.4) + ';color:' + col + ';font:500 11px \'Manrope\',sans-serif;cursor:pointer;">' + (f.seen ? icoSvg('check', 12) : (i + 1)) + '</button>';
+    return '<button data-action="formulaJump" data-i="' + i + '" style="flex-shrink:0;width:30px;height:30px;border-radius:50%;background:' + hexA(col, f.seen ? 0.28 : 0.14) + ';border:1px solid ' + hexA(col, 0.4) + ';color:' + col + ';font:500 11px \'Hanken Grotesk\',sans-serif;cursor:pointer;">' + (f.seen ? icoSvg('check', 12) : (i + 1)) + '</button>';
   }).join('');
   var cards = v.formulas.map(function (f, i) {
     var acc = poleAccent(f.pole);
@@ -3272,32 +3346,32 @@ function tplFormulas(v) {
     return '<div id="fsec-' + i + '" style="margin-top:12px;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--panel);">' +
       '<button data-action="formulaToggle" data-id="' + esc(f.id) + '" style="width:100%;background:none;border:none;padding:14px 16px;display:flex;align-items:center;gap:12px;cursor:pointer;color:var(--ink);text-align:left;">' +
       '<span style="flex-shrink:0;width:34px;height:34px;border-radius:50%;background:' + hexA(acc, f.seen ? 0.22 : 0.12) + ';display:flex;align-items:center;justify-content:center;color:' + acc + ';">' + emo(f.icon, 15) + '</span>' +
-      '<span style="flex:1;min-width:0;"><span style="display:block;font:500 9px \'Manrope\',sans-serif;letter-spacing:.1em;color:' + acc + ';">' + esc((f.pole || '').toUpperCase()) + '</span>' +
-      '<span style="display:block;font:500 14px \'Manrope\',sans-serif;margin-top:2px;">' + esc(f.title) + '</span></span>' +
+      '<span style="flex:1;min-width:0;"><span style="display:block;font:500 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.1em;color:' + acc + ';">' + esc((f.pole || '').toUpperCase()) + '</span>' +
+      '<span style="display:block;font:500 14px \'Hanken Grotesk\',sans-serif;margin-top:2px;">' + esc(f.title) + '</span></span>' +
       (f.seen ? '<span style="flex-shrink:0;color:' + acc + ';">' + icoSvg('check', 13) + '</span>' : '') +
       '<span style="flex-shrink:0;transition:transform .25s;transform:rotate(' + (open ? '90deg' : '0deg') + ');color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button>' +
       (open ? '<div style="padding:0 16px 18px;display:flex;flex-direction:column;gap:12px;">' +
         '<div style="background:' + hexA(acc, 0.1) + ';border:1px solid ' + hexA(acc, 0.3) + ';border-radius:12px;padding:13px 14px;">' +
-        '<div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:' + acc + ';">LA FORMULE</div>' +
-        '<div style="font:500 14.5px/1.5 Manrope,sans-serif;color:var(--ink);margin-top:4px;">' + esc(f.formula) + '</div></div>' +
-        '<div><div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--ink3);">LES ÉTAPES</div>' +
-        '<ol style="margin:6px 0 0;padding-left:18px;font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);">' + f.steps.map(function (s) { return '<li style="margin-top:4px;">' + esc(s) + '</li>'; }).join('') + '</ol></div>' +
+        '<div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:' + acc + ';">LA FORMULE</div>' +
+        '<div style="font:500 14.5px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink);margin-top:4px;">' + esc(f.formula) + '</div></div>' +
+        '<div><div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--ink3);">LES ÉTAPES</div>' +
+        '<ol style="margin:6px 0 0;padding-left:18px;font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' + f.steps.map(function (s) { return '<li style="margin-top:4px;">' + esc(s) + '</li>'; }).join('') + '</ol></div>' +
         '<div style="background:var(--panel2);border-radius:12px;padding:13px 14px;">' +
-        '<div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--ink3);">EXEMPLE CHIFFRÉ</div>' +
-        '<div style="font:400 12px/1.55 \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(f.example.q) + '</div>' +
-        '<div style="font:500 13px \'Manrope\',sans-serif;color:var(--ink);margin-top:8px;">' + esc(f.example.calc) + ' = <span style="color:' + acc + ';">' + esc(f.example.result) + '</span></div></div>' +
+        '<div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--ink3);">EXEMPLE CHIFFRÉ</div>' +
+        '<div style="font:400 12px/1.55 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(f.example.q) + '</div>' +
+        '<div style="font:500 13px \'Hanken Grotesk\',sans-serif;color:var(--ink);margin-top:8px;">' + esc(f.example.calc) + ' = <span style="color:' + acc + ';">' + esc(f.example.result) + '</span></div></div>' +
         '<div class="feedback-box due" style="display:flex;gap:9px;align-items:flex-start;">' +
-        '<span style="flex-shrink:0;color:var(--due);">' + icoSvg('warning', 15) + '</span><div><div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--due);">LE PIÈGE CLASSIQUE</div>' +
-        '<div style="font:400 12px/1.55 \'Manrope\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(f.piege) + '</div></div></div>' +
-        (f.theory ? '<button data-action="ficheGo" data-fiche="' + esc(f.theory) + '" class="hv-a" style="width:100%;text-align:left;background:none;border:1px solid var(--line);border-radius:12px;padding:11px 13px;display:flex;align-items:center;gap:7px;font:500 11.5px \'Manrope\',sans-serif;color:' + acc + ';cursor:pointer;">' + icoSvg('book', 13) + 'Revoir la fiche de cours liée →</button>' : '') +
+        '<span style="flex-shrink:0;color:var(--due);">' + icoSvg('warning', 15) + '</span><div><div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--due);">LE PIÈGE CLASSIQUE</div>' +
+        '<div style="font:400 12px/1.55 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(f.piege) + '</div></div></div>' +
+        (f.theory ? '<button data-action="ficheGo" data-fiche="' + esc(f.theory) + '" class="hv-a" style="width:100%;text-align:left;background:none;border:1px solid var(--line);border-radius:12px;padding:11px 13px;display:flex;align-items:center;gap:7px;font:500 11.5px \'Hanken Grotesk\',sans-serif;color:' + acc + ';cursor:pointer;">' + icoSvg('book', 13) + 'Revoir la fiche de cours liée →</button>' : '') +
         '</div>' : '') + '</div>';
   }).join('');
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:32px 26px 22px;background:linear-gradient(160deg,' + hexA('#00E08F', 0.18) + ',transparent 70%);">' +
     '<button data-action="goBack" class="btn-back hv-a" style="color:#00E08F;"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
-    '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px;font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);"><div>MÉTHODO</div><div style="color:#00E08F;">' + v.formulesSeenCount + '/' + v.formulas.length + ' VUES</div></div>' +
-    '<div style="font:300 30px/1.15 Manrope,sans-serif;letter-spacing:-.02em;margin-top:10px;">Boîte à <span style="font-style:italic;color:#00E08F;">formules</span></div>' +
-    '<div style="font:400 12.5px/1.65 \'Manrope\',sans-serif;color:var(--ink2);margin-top:12px;">Toutes les méthodologies de calcul de l\'app, en un seul endroit : la formule, les étapes, un exemple chiffré, et le piège classique à éviter.</div>' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px;font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);"><div>MÉTHODO</div><div style="color:#00E08F;">' + v.formulesSeenCount + '/' + v.formulas.length + ' VUES</div></div>' +
+    '<div style="font:300 30px/1.15 \'Fraunces\',sans-serif;letter-spacing:-.02em;margin-top:10px;">Boîte à <span style="font-style:italic;color:#00E08F;">formules</span></div>' +
+    '<div style="font:400 12.5px/1.65 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:12px;">Toutes les méthodologies de calcul de l\'app, en un seul endroit : la formule, les étapes, un exemple chiffré, et le piège classique à éviter.</div>' +
     '<div style="margin-top:16px;display:flex;gap:8px;overflow-x:auto;padding-bottom:2px;">' + toc + '</div></div>' +
     '<div style="padding:6px 24px 30px;">' + cards + '</div>' +
     '<div style="height:10px;"></div></div>';
@@ -3337,8 +3411,8 @@ function tplLabo() {
     laboField('Durée', 'frYr', 1, 40, 1, 25) +
     laboKpiRow([{ id: 'frNet', label: 'CE QUE TU AS (NET)', color: 'var(--acc)' }, { id: 'frCost', label: 'COÛT TOTAL DES FRAIS', color: 'var(--warn)' }]) +
     laboBar('frBarCap', 'frBarInt') + laboNote('frNote');
-  var guide = '<button type="button" id="pxGuideBtn" style="width:100%;text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:11px 13px;font:500 12px \'Manrope\',sans-serif;color:var(--ink);cursor:pointer;margin-top:14px;display:flex;align-items:center;gap:8px;"><span style="flex-shrink:0;color:var(--ink3);">' + icoSvg('scroll', 14) + '</span>Comment remplir depuis un DIC ? (exemples)</button>' +
-    '<div id="pxGuide" style="display:none;margin-top:10px;background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:14px;font:400 11.5px/1.6 \'Manrope\',sans-serif;color:var(--ink2);">' +
+  var guide = '<button type="button" id="pxGuideBtn" style="width:100%;text-align:left;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:11px 13px;font:500 12px \'Hanken Grotesk\',sans-serif;color:var(--ink);cursor:pointer;margin-top:14px;display:flex;align-items:center;gap:8px;"><span style="flex-shrink:0;color:var(--ink3);">' + icoSvg('scroll', 14) + '</span>Comment remplir depuis un DIC ? (exemples)</button>' +
+    '<div id="pxGuide" style="display:none;margin-top:10px;background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:14px;font:400 11.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">' +
     '<div>Reporte chaque valeur du DIC dans les bonnes cases :</div>' +
     '<div style="margin-top:8px;"><b style="color:var(--ink);">Montant investi</b> — « Scénarios de performance » → « Exemple d’investissement » <i>(ex. 10 000 €)</i></div>' +
     '<div style="margin-top:6px;"><b style="color:var(--ink);">Coupon /an (brut)</b> — Section 1 → « Intérêts » <i>(ex. 8 %)</i></div>' +
@@ -3349,7 +3423,7 @@ function tplLabo() {
     '<div style="margin-top:6px;"><b style="color:var(--ink);">Coûts de sortie</b> — Section 4 → « Coûts de sortie », dus seulement si vente avant terme <i>(ex. 1,00 %)</i></div>' +
     '<div style="margin-top:10px;display:flex;gap:7px;align-items:flex-start;color:var(--info);"><span style="flex-shrink:0;">' + icoSvg('bulb', 14) + '</span><span>Les frais du DIC sont ceux du PRODUIT. Ajoute à part les frais d’entrée du CGP / de l’enveloppe, absents du DIC.</span></div>' +
     '<div style="margin-top:8px;display:flex;gap:7px;align-items:flex-start;"><span style="flex-shrink:0;color:var(--acc);">' + icoSvg('check', 14) + '</span><span>Contrôle : « l’incidence des coûts annuels » du DIC (à l’échéance) doit être proche de ce qu’affiche le simulateur.</span></div>' +
-    '<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;"><button type="button" id="pxFillCiti" style="flex:1;background:var(--acc);color:var(--on);border:none;border-radius:12px;padding:9px 12px;font:600 11px \'Manrope\',sans-serif;cursor:pointer;">Exemple Citi (décrément)</button><button type="button" id="pxFillMS" style="flex:1;background:none;border:1px solid var(--line);color:var(--ink);border-radius:12px;padding:9px 12px;font:500 11px \'Manrope\',sans-serif;cursor:pointer;">Exemple Morgan Stanley</button></div>' +
+    '<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;"><button type="button" id="pxFillCiti" style="flex:1;background:var(--acc);color:var(--on);border:none;border-radius:12px;padding:9px 12px;font:600 11px \'Hanken Grotesk\',sans-serif;cursor:pointer;">Exemple Citi (décrément)</button><button type="button" id="pxFillMS" style="flex:1;background:none;border:1px solid var(--line);color:var(--ink);border-radius:12px;padding:9px 12px;font:500 11px \'Hanken Grotesk\',sans-serif;cursor:pointer;">Exemple Morgan Stanley</button></div>' +
     '</div>';
   var card5 = guide +
     laboField('Montant investi', 'pxCap', 5000, 500000, 1000, 10000) +
@@ -3357,38 +3431,38 @@ function tplLabo() {
     laboField('Décrément de l’indice (pts/an)', 'pxDec', 0, 6, 0.1, 4.7) +
     laboField('Barrière de protection du capital (%)', 'pxBar', 0, 100, 5, 40) +
     laboField('Durée totale', 'pxN', 1, 12, 1, 12) +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:16px;">FRAIS DU PRODUIT (DIC)</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:16px;">FRAIS DU PRODUIT (DIC)</div>' +
     laboField('Coûts d’entrée produit', 'pxEnt', 0, 12, 0.1, 8.9) +
     laboField('Frais de gestion /an produit', 'pxGes', 0, 3, 0.1, 0.8) +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:16px;">FRAIS CÔTÉ CGP / ENVELOPPE (HORS DIC)</div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:16px;">FRAIS CÔTÉ CGP / ENVELOPPE (HORS DIC)</div>' +
     laboField('Frais d’entrée CGP / enveloppe', 'pxCgp', 0, 5, 0.1, 0) +
     laboField('Valeur liquidative initiale de la part', 'pxPart', 10, 1000, 10, 100) +
-    '<div class="feedback-box due" style="margin-top:10px;"><div style="font:600 9px \'Manrope\',sans-serif;letter-spacing:.09em;color:var(--due);margin-bottom:4px;">ATTENTION</div><div style="font:400 11px/1.55 \'Manrope\',sans-serif;color:var(--ink2);">Ces frais sont prélevés avant l’achat des parts : ils réduisent le nominal qui travaille réellement dans le produit, pas seulement le résultat final.</div></div>' +
-    '<div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:16px;">SCÉNARIO DE SORTIE</div>' +
+    '<div class="feedback-box due" style="margin-top:10px;"><div style="font:600 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.09em;color:var(--due);margin-bottom:4px;">ATTENTION</div><div style="font:400 11px/1.55 \'Hanken Grotesk\',sans-serif;color:var(--ink2);">Ces frais sont prélevés avant l’achat des parts : ils réduisent le nominal qui travaille réellement dans le produit, pas seulement le résultat final.</div></div>' +
+    '<div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-top:16px;">SCÉNARIO DE SORTIE</div>' +
     laboSeg3('scAuto', 'Remb. anticipé', 'scEch', 'À l’échéance', 'scVol', 'Sortie volontaire') +
-    '<div id="pxScenHint" style="font:400 11px/1.5 \'Manrope\',sans-serif;color:var(--ink3);margin-top:8px;"></div>' +
+    '<div id="pxScenHint" style="font:400 11px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:8px;"></div>' +
     '<div id="pxYrRow" style="display:none;">' + laboField('Année de sortie / de rappel', 'pxYr', 1, 12, 1, 3) + '</div>' +
     '<div id="pxPerfRow" style="display:none;">' + laboField('Performance du sous-jacent (avant décrément)', 'pxPerf', -70, 40, 1, -30) + '</div>' +
     '<div id="pxSorRow" style="display:none;">' + laboField('Coûts de sortie (si tu retires)', 'pxSor', 0, 5, 0.1, 1) + '</div>' +
     laboKpiRow([{ id: 'pxCost', label: 'FRAIS DÉDUITS', color: 'var(--warn)' }, { id: 'pxRes', label: 'TU RÉCUPÈRES' }, { id: 'pxNet', label: 'RÉSULTAT /AN', color: 'var(--acc)' }]) +
     '<div id="pxBreak" style="margin-top:6px;"></div>' + laboNote('pxNote') +
     '<div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line);">' +
-    '<div style="font:500 13px \'Manrope\',sans-serif;">Scénarios du DIC (PRIIPS)</div>' +
-    '<div style="font:400 11px/1.6 \'Manrope\',sans-serif;color:var(--ink3);margin-top:4px;">Reporte les hypothèses de performance du sous-jacent des 4 scénarios réglementaires — ou ajoute les tiens — pour voir le montant net réellement perçu une fois les frais cabinet + produit déduits.</div>' +
+    '<div style="font:500 13px \'Hanken Grotesk\',sans-serif;">Scénarios du DIC (PRIIPS)</div>' +
+    '<div style="font:400 11px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:4px;">Reporte les hypothèses de performance du sous-jacent des 4 scénarios réglementaires — ou ajoute les tiens — pour voir le montant net réellement perçu une fois les frais cabinet + produit déduits.</div>' +
     '<div id="pxScenTable" style="margin-top:10px;"></div>' +
-    '<button type="button" id="pxScenAdd" style="width:100%;margin-top:10px;background:none;border:1px dashed var(--line);color:var(--ink2);border-radius:10px;padding:8px;font:500 11.5px \'Manrope\',sans-serif;cursor:pointer;">+ Ajouter un scénario</button>' +
+    '<button type="button" id="pxScenAdd" style="width:100%;margin-top:10px;background:none;border:1px dashed var(--line);color:var(--ink2);border-radius:10px;padding:8px;font:500 11.5px \'Hanken Grotesk\',sans-serif;cursor:pointer;">+ Ajouter un scénario</button>' +
     '</div>';
 
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:58px 24px 0;"><button data-action="goBack" class="btn-back hv-a"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
-    '<div style="font:300 34px/1.1 Manrope,sans-serif;letter-spacing:-.025em;margin-top:16px;">Labo <span style="font-style:italic;">interactif</span></div>' +
-    '<div style="font:400 13px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:10px;">5 simulateurs, 5 usages distincts. Chiffres élevés supportés — adapte-les à tes clients.</div></div>' +
+    '<div style="font:300 34px/1.1 \'Fraunces\',sans-serif;letter-spacing:-.025em;margin-top:16px;">Labo <span style="font-style:italic;">interactif</span></div>' +
+    '<div style="font:400 13px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:10px;">5 simulateurs, 5 usages distincts. Chiffres élevés supportés — adapte-les à tes clients.</div></div>' +
     '<div style="margin:0 24px;">' +
-    laboCard('UTILITÉ', 'var(--gold)', '🌱', 'Intérêts composés + versements', 'La puissance du temps + de l’épargne régulière.', card1) +
-    laboCard('UTILITÉ', 'var(--acc)', '💸', 'Levier fiscal du PER', 'Ton vrai gain fiscal PER selon tes revenus (gère les effets de tranche).', card2) +
-    laboCard('UTILITÉ', 'var(--ink2)', '🏦', 'Crédit : mensualité & coût total', 'Le vrai coût d’un emprunt.', card3) +
-    laboCard('UTILITÉ', 'var(--warn)', '🔍', 'Frais : combien ça coûte vraiment', 'Un seul capital investi, sans versements réguliers — pour isoler visuellement l\'effet des frais dans le temps (différent du simulateur d\'épargne ci-dessus, qui gère versements + frais ensemble).', card4) +
-    laboCard('UTILITÉ', 'var(--gold)', '🧾', 'Produit structuré : coûts, coupon & scénarios', 'Décortiquer un structuré depuis son DIC.', card5) +
+    laboCard('UTILITÉ', 'var(--gold)', 'flask', 'Intérêts composés + versements', 'La puissance du temps + de l’épargne régulière.', card1) +
+    laboCard('UTILITÉ', 'var(--acc)', 'coin', 'Levier fiscal du PER', 'Ton vrai gain fiscal PER selon tes revenus (gère les effets de tranche).', card2) +
+    laboCard('UTILITÉ', 'var(--ink2)', 'bank', 'Crédit : mensualité & coût total', 'Le vrai coût d’un emprunt.', card3) +
+    laboCard('UTILITÉ', 'var(--warn)', 'search', 'Frais : combien ça coûte vraiment', 'Un seul capital investi, sans versements réguliers — pour isoler visuellement l\'effet des frais dans le temps (différent du simulateur d\'épargne ci-dessus, qui gère versements + frais ensemble).', card4) +
+    laboCard('UTILITÉ', 'var(--gold)', 'flask', 'Produit structuré : coûts, coupon & scénarios', 'Décortiquer un structuré depuis son DIC.', card5) +
     '</div><div style="height:32px;"></div></div>';
 }
 
@@ -3500,14 +3574,14 @@ function wireLabo() {
     return { valeur: valeur, rendNet: rendNet };
   }
   function renderPxScenTable() {
-    var head = '<div style="display:flex;align-items:center;gap:8px;padding-bottom:8px;font:500 9px \'Manrope\',sans-serif;letter-spacing:.06em;color:var(--ink3);"><span style="flex:1;">SCÉNARIO</span><span style="width:60px;text-align:right;">S-JACENT</span><span style="width:76px;text-align:right;">NET REÇU</span><span style="width:52px;text-align:right;">/AN</span><span style="width:18px;"></span></div>';
+    var head = '<div style="display:flex;align-items:center;gap:8px;padding-bottom:8px;font:500 9px \'Hanken Grotesk\',sans-serif;letter-spacing:.06em;color:var(--ink3);"><span style="flex:1;">SCÉNARIO</span><span style="width:60px;text-align:right;">S-JACENT</span><span style="width:76px;text-align:right;">NET REÇU</span><span style="width:52px;text-align:right;">/AN</span><span style="width:18px;"></span></div>';
     var rows = laboState.pxScenarios.map(function (s, i) {
       var c = pxScenCompute(s);
       return '<div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line);">' +
-        '<input data-pxrow="' + i + '" data-f="label" value="' + esc(s.label) + '" style="flex:1;min-width:0;background:none;border:none;color:var(--ink);font:500 11px \'Manrope\',sans-serif;padding:0;">' +
-        '<span style="width:60px;display:flex;align-items:center;justify-content:flex-end;gap:2px;"><input data-pxrow="' + i + '" data-f="perf" type="number" value="' + s.perf + '" style="width:42px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--ink);font:500 11px \'Manrope\',sans-serif;padding:4px 4px;text-align:right;"><span style="font:400 9.5px \'Manrope\',sans-serif;color:var(--ink3);">%</span></span>' +
-        '<span id="pxScenVal_' + i + '" style="width:76px;text-align:right;font:500 11.5px \'Manrope\',sans-serif;color:var(--ink);">' + euro(c.valeur) + '</span>' +
-        '<span id="pxScenRend_' + i + '" style="width:52px;text-align:right;font:500 11px \'Manrope\',sans-serif;color:' + (c.rendNet >= 0 ? 'var(--acc2)' : 'var(--bad)') + ';">' + pctv(c.rendNet) + '</span>' +
+        '<input data-pxrow="' + i + '" data-f="label" value="' + esc(s.label) + '" style="flex:1;min-width:0;background:none;border:none;color:var(--ink);font:500 11px \'Hanken Grotesk\',sans-serif;padding:0;">' +
+        '<span style="width:60px;display:flex;align-items:center;justify-content:flex-end;gap:2px;"><input data-pxrow="' + i + '" data-f="perf" type="number" value="' + s.perf + '" style="width:42px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--ink);font:500 11px \'Hanken Grotesk\',sans-serif;padding:4px 4px;text-align:right;"><span style="font:400 9.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);">%</span></span>' +
+        '<span id="pxScenVal_' + i + '" style="width:76px;text-align:right;font:500 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink);">' + euro(c.valeur) + '</span>' +
+        '<span id="pxScenRend_' + i + '" style="width:52px;text-align:right;font:500 11px \'Hanken Grotesk\',sans-serif;color:' + (c.rendNet >= 0 ? 'var(--acc2)' : 'var(--bad)') + ';">' + pctv(c.rendNet) + '</span>' +
         '<button data-pxdel="' + i + '" type="button" style="width:18px;background:none;border:none;color:var(--ink3);cursor:pointer;padding:0;display:flex;align-items:center;">' + icoSvg('cross', 12) + '</button></div>';
     }).join('');
     $('pxScenTable').innerHTML = head + rows;
@@ -3626,14 +3700,14 @@ function mentalGen() { return _pick(MEN_GENS)(); }
 function tplMental(v) {
   return '<div style="flex:1;overflow:auto;min-height:0;">' +
     '<div style="padding:58px 24px 0;"><button data-action="goBack" class="btn-back hv-a"><span class="bkarr">' + icoSvg('chevron-left', 15) + '</span>Retour</button>' +
-    '<div style="font:300 34px/1.1 Manrope,sans-serif;letter-spacing:-.025em;margin-top:16px;text-align:center;">Calcul <span style="font-style:italic;">mental</span></div>' +
-    '<div style="font:400 13px/1.6 \'Manrope\',sans-serif;color:var(--ink2);margin-top:10px;text-align:center;">' + mentalState.total + ' questions, ' + MEN_TIME + ' s chacune. À chaque réponse, une astuce de calcul — et un récapitulatif complet à la fin.</div></div>' +
+    '<div style="font:300 34px/1.1 \'Fraunces\',sans-serif;letter-spacing:-.025em;margin-top:16px;text-align:center;">Calcul <span style="font-style:italic;">mental</span></div>' +
+    '<div style="font:400 13px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:10px;text-align:center;">' + mentalState.total + ' questions, ' + MEN_TIME + ' s chacune. À chaque réponse, une astuce de calcul — et un récapitulatif complet à la fin.</div></div>' +
     '<div id="menStage" style="margin:24px 24px 0;"></div><div style="height:32px;"></div></div>';
 }
 function mentalIntroHtml(v) {
   return '<div style="background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:24px;text-align:center;">' +
-    '<div style="font:300 22px Manrope,sans-serif;">Prêt ?</div>' +
-    '<div style="font:400 12px \'Manrope\',sans-serif;color:var(--ink2);margin-top:10px;">Meilleur score : <b style="color:var(--ink);font-family:\'Manrope\',sans-serif;">' + v.mentalBest + '</b> / ' + mentalState.total + '</div>' +
+    '<div style="font:300 22px \'Fraunces\',sans-serif;">Prêt ?</div>' +
+    '<div style="font:400 12px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:10px;">Meilleur score : <b style="color:var(--ink);font-family:\'Hanken Grotesk\',sans-serif;">' + v.mentalBest + '</b> / ' + mentalState.total + '</div>' +
     '<button data-action="mentalStart" class="btn-cta-sm" style="margin-top:16px;">Commencer →</button></div>';
 }
 function wireMentalIntro() {
@@ -3647,13 +3721,13 @@ function mentalNext() {
   mentalState.cur = mentalGen(); mentalState.left = MEN_TIME; mentalState.answered = false;
   var stage = document.getElementById('menStage');
   if (!stage) return;
-  stage.innerHTML = '<div style="text-align:center;font:500 11px \'Manrope\',sans-serif;color:var(--ink2);">Question ' + (mentalState.idx + 1) + ' / ' + mentalState.total + ' · Score ' + mentalState.score + '</div>' +
+  stage.innerHTML = '<div style="text-align:center;font:500 11px \'Hanken Grotesk\',sans-serif;color:var(--ink2);">Question ' + (mentalState.idx + 1) + ' / ' + mentalState.total + ' · Score ' + mentalState.score + '</div>' +
     '<div style="height:4px;border-radius:2px;background:var(--line);overflow:hidden;margin-top:10px;"><div id="menBar" style="height:4px;background:var(--acc);width:100%;"></div></div>' +
-    '<div id="menTimer" style="text-align:center;font:500 26px \'Manrope\',sans-serif;margin-top:10px;color:var(--ink);">' + MEN_TIME + '</div>' +
+    '<div id="menTimer" style="text-align:center;font:500 26px \'Fraunces\',sans-serif;margin-top:10px;color:var(--ink);">' + MEN_TIME + '</div>' +
     '<div id="menCard" style="background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:20px;margin-top:12px;">' +
-    '<div id="menQ" style="font:300 22px/1.35 Manrope,sans-serif;text-align:center;"></div>' +
+    '<div id="menQ" style="font:300 22px/1.35 \'Fraunces\',sans-serif;text-align:center;"></div>' +
     '<input id="menInp" type="number" inputmode="decimal" autocomplete="off" placeholder="?" style="margin-top:16px;">' +
-    '<div id="menTip" style="display:none;margin-top:12px;font:400 12.5px/1.6 \'Manrope\',sans-serif;color:var(--acc);"></div>' +
+    '<div id="menTip" style="display:none;margin-top:12px;font:400 12.5px/1.6 \'Hanken Grotesk\',sans-serif;color:var(--acc);"></div>' +
     '<div style="margin-top:14px;"><button id="menValid" class="btn-cta" style="width:100%;">Valider →</button></div></div>';
   var qEl = document.getElementById('menQ'), inp = document.getElementById('menInp');
   qEl.textContent = mentalState.cur.q;
@@ -3693,12 +3767,12 @@ function mentalAnswer(timeout) {
   if (inp) inp.disabled = true;
   var vb = document.getElementById('menValid'); if (vb) vb.style.display = 'none';
   var badge = document.createElement('div');
-  badge.style.cssText = 'text-align:center;font:600 14px \'Manrope\',sans-serif;border-radius:12px;padding:10px;margin-bottom:14px;' +
+  badge.style.cssText = 'text-align:center;font:600 14px \'Hanken Grotesk\',sans-serif;border-radius:12px;padding:10px;margin-bottom:14px;' +
     (ok ? 'background:' + hexA('#00E08F', 0.16) + ';color:#00E08F;' : 'background:' + hexA('#FF6B6B', 0.16) + ';color:#FF6B6B;');
   badge.innerHTML = '<span style="display:inline-flex;align-items:center;gap:6px;justify-content:center;">' + icoSvg(ok ? 'check' : (timeout ? 'clock' : 'cross'), 15) + (ok ? 'Correct !' : (timeout ? 'Temps écoulé' : 'Raté')) + '</span>';
   card.insertBefore(badge, card.firstChild);
   var qEl = document.getElementById('menQ');
-  if (qEl && !ok) qEl.innerHTML = esc(mentalState.cur.q) + '<div style="font:500 13px \'Manrope\',sans-serif;color:var(--bad);margin-top:8px;">Bonne réponse : ' + fmtNum(mentalState.cur.a) + '</div>';
+  if (qEl && !ok) qEl.innerHTML = esc(mentalState.cur.q) + '<div style="font:500 13px \'Hanken Grotesk\',sans-serif;color:var(--bad);margin-top:8px;">Bonne réponse : ' + fmtNum(mentalState.cur.a) + '</div>';
   var tip = document.getElementById('menTip');
   if (tip) { tip.innerHTML = '<span style="display:inline-flex;gap:6px;"><span style="flex-shrink:0;">' + icoSvg('bulb', 13) + '</span><span><b>Méthode :</b> ' + esc(mentalState.cur.method) + '</span></span>'; tip.style.display = 'block'; tip.style.background = 'var(--panel2)'; tip.style.border = '1px solid var(--line)'; tip.style.borderRadius = '12px'; tip.style.padding = '12px 14px'; }
   mentalState.idx++;
@@ -3719,17 +3793,17 @@ function mentalEnd() {
   if (!stage) return;
   var pct = Math.round(mentalState.score / mentalState.total * 100);
   var h = '<div style="background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:24px;text-align:center;">' +
-    '<div style="font:400 12px \'Manrope\',sans-serif;color:var(--ink2);">Terminé !</div>' +
-    '<div style="font:300 46px Manrope,sans-serif;margin-top:8px;">' + mentalState.score + ' / ' + mentalState.total + '</div>' +
-    '<div style="font:400 12.5px \'Manrope\',sans-serif;color:var(--ink2);margin-top:6px;">' + (pct >= 80 ? 'Excellent' : pct >= 50 ? 'Bien' : 'À retravailler') + (wasBest ? ' — nouveau record !' : '') + '</div>' +
-    '<div style="font:400 11.5px \'Manrope\',sans-serif;color:var(--ink3);margin-top:4px;">Meilleur : <b style="color:var(--ink);font-family:\'Manrope\',sans-serif;">' + (store.mentalBest || 0) + '</b> / ' + mentalState.total + '</div>' +
+    '<div style="font:400 12px \'Hanken Grotesk\',sans-serif;color:var(--ink2);">Terminé !</div>' +
+    '<div style="font:300 46px \'Fraunces\',sans-serif;margin-top:8px;">' + mentalState.score + ' / ' + mentalState.total + '</div>' +
+    '<div style="font:400 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:6px;">' + (pct >= 80 ? 'Excellent' : pct >= 50 ? 'Bien' : 'À retravailler') + (wasBest ? ' — nouveau record !' : '') + '</div>' +
+    '<div style="font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:4px;">Meilleur : <b style="color:var(--ink);font-family:\'Hanken Grotesk\',sans-serif;">' + (store.mentalBest || 0) + '</b> / ' + mentalState.total + '</div>' +
     '<button id="menAgain" class="btn-cta-sm" style="margin-top:14px;">Rejouer →</button></div>';
-  h += '<div style="margin-top:16px;"><div style="font:600 10px \'Manrope\',sans-serif;letter-spacing:.12em;color:var(--ink3);">RÉCAPITULATIF</div><div style="display:flex;flex-direction:column;gap:9px;margin-top:12px;">';
+  h += '<div style="margin-top:16px;"><div style="font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);">RÉCAPITULATIF</div><div style="display:flex;flex-direction:column;gap:9px;margin-top:12px;">';
   mentalState.log.forEach(function (r) {
     h += '<div style="background:var(--panel);border:1px solid ' + (r.ok ? 'var(--line)' : 'var(--bad)') + ';border-radius:14px;padding:12px;">' +
-      '<div style="display:flex;gap:9px;align-items:flex-start;font:400 12.5px/1.4 \'Manrope\',sans-serif;"><span style="color:' + (r.ok ? 'var(--acc)' : 'var(--bad)') + ';flex-shrink:0;">' + icoSvg(r.ok ? 'check' : 'cross', 13) + '</span><span>' + esc(r.q) + '</span></div>' +
-      '<div style="font:400 11.5px \'Manrope\',sans-serif;color:var(--ink2);margin-top:6px;">Ta réponse : <b style="color:var(--ink);">' + esc(r.your) + '</b> · Bonne réponse : <b style="color:var(--ink);">' + fmtNum(r.a) + '</b></div>' +
-      '<div style="display:flex;gap:6px;align-items:flex-start;font:400 11px/1.5 \'Manrope\',sans-serif;color:var(--acc);margin-top:6px;"><span style="flex-shrink:0;">' + icoSvg('bulb', 12) + '</span><span>' + esc(r.method) + '</span></div></div>';
+      '<div style="display:flex;gap:9px;align-items:flex-start;font:400 12.5px/1.4 \'Hanken Grotesk\',sans-serif;"><span style="color:' + (r.ok ? 'var(--acc)' : 'var(--bad)') + ';flex-shrink:0;">' + icoSvg(r.ok ? 'check' : 'cross', 13) + '</span><span>' + esc(r.q) + '</span></div>' +
+      '<div style="font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:6px;">Ta réponse : <b style="color:var(--ink);">' + esc(r.your) + '</b> · Bonne réponse : <b style="color:var(--ink);">' + fmtNum(r.a) + '</b></div>' +
+      '<div style="display:flex;gap:6px;align-items:flex-start;font:400 11px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--acc);margin-top:6px;"><span style="flex-shrink:0;">' + icoSvg('bulb', 12) + '</span><span>' + esc(r.method) + '</span></div></div>';
   });
   h += '</div></div>';
   stage.innerHTML = h;
@@ -3753,16 +3827,42 @@ function reviveSvgReveal(root) {
   });
 }
 
+function prefersReducedMotion() {
+  try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) { return false; }
+}
 function animateCountUp(root) {
+  var reduced = prefersReducedMotion();
   root.querySelectorAll('[data-countup]').forEach(function (el) {
     var target = parseFloat(el.getAttribute('data-countup'));
     if (!isFinite(target)) return;
     var suffix = el.getAttribute('data-countup-suffix') || '';
-    var start = performance.now(), dur = 700;
+    if (reduced) { el.textContent = Math.round(target) + suffix; return; }
+    var start = performance.now(), dur = 900;
     function tick(now) {
       var p = Math.min(1, (now - start) / dur);
       var eased = 1 - Math.pow(1 - p, 3);
       el.textContent = Math.round(target * eased) + suffix;
+      if (p < 1) requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  });
+}
+// Anime le remplissage des anneaux circulaires (conic-gradient) de 0 à leur
+// valeur finale, au lieu d'un saut instantané — même easing/durée que les
+// compteurs chiffrés pour que les deux animations se lisent comme un tout.
+function animateRings(root) {
+  var reduced = prefersReducedMotion();
+  root.querySelectorAll('.pctring[data-ring-pct]').forEach(function (el) {
+    var target = Math.max(0, Math.min(100, parseFloat(el.getAttribute('data-ring-pct')) || 0));
+    var color = el.getAttribute('data-ring-color') || 'var(--acc)';
+    var track = el.getAttribute('data-ring-track') || 'var(--line)';
+    if (reduced) { el.style.background = 'conic-gradient(' + color + ' ' + (target * 3.6) + 'deg,' + track + ' ' + (target * 3.6) + 'deg 360deg)'; return; }
+    var start = performance.now(), dur = 900;
+    function tick(now) {
+      var p = Math.min(1, (now - start) / dur);
+      var eased = 1 - Math.pow(1 - p, 3);
+      var deg = (target * eased * 3.6).toFixed(1);
+      el.style.background = 'conic-gradient(' + color + ' ' + deg + 'deg,' + track + ' ' + deg + 'deg 360deg)';
       if (p < 1) requestAnimationFrame(tick);
     }
     requestAnimationFrame(tick);
@@ -3910,8 +4010,10 @@ function render() {
     void screenEl.offsetWidth;
     screenEl.classList.add(animClass);
     animateCountUp(screenEl);
+    animateRings(screenEl);
   } else if (justBecameReady) {
     animateCountUp(screenEl);
+    animateRings(screenEl);
   }
 }
 
@@ -4232,6 +4334,16 @@ document.addEventListener('DOMContentLoaded', function () {
       if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (err) {} }
     }
   });
+  // Retour visuel bref au clic/tap, un peu plus marqué que le simple
+  // :active{transform:scale} — même mécanique pour tous les boutons/lignes
+  // interactives, sans effet gadget (pas de ripple, juste un petit "tap").
+  appEl.addEventListener('pointerdown', function (e) {
+    var el = e.target.closest('button, [data-action], .hv-a, .hv-b, .hv-c, .btab, .tab-item, .opt-row');
+    if (!el) return;
+    el.classList.remove('tap-fx');
+    void el.offsetWidth;
+    el.classList.add('tap-fx');
+  }, { passive: true });
   load();
   if (!store.seeded) { state.screen = 'onb'; state.onb = -1; }
   render();
