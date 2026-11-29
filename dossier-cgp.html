@@ -182,13 +182,10 @@ button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px soli
    3) .seal / .seal-wax      — badge plat rond, teinté à .14 d'opacité,
       icône SVG centrée — remplace le sceau en relief.
    + .folio-num              — gros chiffres hero, en Fraunces (serif éditorial).
-   + .folio-kicker           — surtitre avec tiret vert.
+   + .folio-kicker           — surtitre, sans ornement.
    + .paper-ruled            — neutralisé (pas de fond réglé "registre"). */
 .folio-num{font-family:'Fraunces',serif;font-weight:600;letter-spacing:-.02em;line-height:.95;color:var(--ink);font-variant-numeric:tabular-nums}
-.folio-kicker{display:inline-flex;align-items:center;gap:8px;font:700 10px 'Hanken Grotesk',sans-serif;letter-spacing:.12em;color:var(--ink3)}
-.folio-kicker::before{content:'';width:12px;height:2px;border-radius:1px;background:var(--acc);flex-shrink:0}
-.folio-kicker.fk-r::before{display:none}
-.folio-kicker.fk-r::after{content:'';width:12px;height:2px;border-radius:1px;background:var(--acc);flex-shrink:0;order:1}
+.folio-kicker{display:inline-flex;align-items:center;font:600 10.5px 'Hanken Grotesk',sans-serif;letter-spacing:.04em;color:var(--ink3)}
 
 .ledger{border-top:1px solid var(--line)}
 .ledger-row{position:relative;display:flex;align-items:center;gap:10px;padding:13px 2px;border-bottom:1px solid var(--line)}
