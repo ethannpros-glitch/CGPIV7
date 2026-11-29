@@ -1254,7 +1254,10 @@ function computeVals() {
       v.memvizTimeTotal = st.memvizTimeTotal || 1;
       v.memvizFullSvg = q.svg;
       v.memvizBlankSvg = (q.svg || '').replace(/(<[^>]*data-hole="[^"]*"[^>]*)>/g, function (m, g) { return g + ' opacity="0">'; });
-      v.memvizInputs = mvHoles.map(function (h, i) { return { i: i, n: h.n, value: st.memvizAnswers[i] || '' }; });
+      v.memvizInputs = mvHoles.map(function (h, i) {
+        var t = (q.trous || []).filter(function (tr) { return String(tr.id) === String(h.key); })[0];
+        return { i: i, n: h.n, value: st.memvizAnswers[i] || '', libelle: t && t.libelle };
+      });
       v.memvizResult = st.memvizResult;
     } else {
       v.memvizPhase = ''; v.memvizFullSvg = ''; v.memvizBlankSvg = ''; v.memvizInputs = []; v.memvizResult = null;
@@ -1639,7 +1642,7 @@ function tplMemviz(v) {
     }).join('') + '</div>';
   } else {
     out += '<div style="display:flex;flex-direction:column;gap:10px;margin-top:14px;">' + v.memvizInputs.map(function (inp) {
-      return '<div><label style="display:block;font:600 10px \'Hanken Grotesk\',sans-serif;letter-spacing:.12em;color:var(--ink3);margin-bottom:5px;">ÉLÉMENT MASQUÉ ' + inp.n + '</label>' +
+      return '<div><label style="display:block;font:500 12.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-bottom:5px;">' + (inp.libelle ? esc(inp.libelle) : 'Élément masqué ' + inp.n + ' — quelle réponse ?') + '</label>' +
         '<input data-memviz-input data-i="' + inp.i + '" value="' + esc(inp.value) + '" placeholder="Votre réponse" style="width:100%;box-sizing:border-box;font:500 14px \'Hanken Grotesk\',sans-serif;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;color:var(--ink);outline:none;" /></div>';
     }).join('') + '</div>';
   }
