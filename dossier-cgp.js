@@ -1875,7 +1875,7 @@ function tplParcours(v) {
     '<span style="width:54px;height:54px;border-radius:50%;background:var(--bg-hi);display:flex;align-items:center;justify-content:center;font:600 13px \'Hanken Grotesk\',sans-serif;color:var(--acc);">' + v.parcoursOverallPct + '%</span></div>' +
     '<div><div class="folio-num" style="font-size:24px;">Semaine ' + v.parcoursCurrentWeek + ' <span style="font-style:italic;color:var(--ink3);font-size:16px;">/ 9</span></div>' +
     '<div style="font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink3);margin-top:4px;">Jour ' + v.parcoursDayInWeek + '/' + v.parcoursWeekLenDays + ' de cette semaine</div></div></div>' +
-    '<div style="margin-top:16px;display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--panel);border:1px solid var(--line);border-left:3px solid ' + paceColor + ';border-radius:4px;padding:12px 14px;">' +
+    '<div style="margin-top:16px;display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;">' +
     '<span style="font:500 12px \'Hanken Grotesk\',sans-serif;color:' + paceColor + ';">' + esc(v.parcoursPaceLabel || '') + '</span>' +
     '<span style="font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink3);flex-shrink:0;">Objectif · ' + esc(v.parcoursDeadlineLabel || '') + '</span></div></div>' +
     '<div style="margin:24px 24px 0;">' + weeks + '</div>' +
@@ -1945,7 +1945,7 @@ function tplHome(v) {
       : '<span class="pos-ico tinted" style="color:var(--acc);">' + icoSvg('compass', 16) + '</span>') +
     '<span style="flex:1;"><span style="display:block;font:500 13.5px \'Hanken Grotesk\',sans-serif;">Mon parcours</span><span style="display:block;font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(v.parcoursWeekLabel) + '</span></span>' +
     '<span style="color:var(--ink3);">' + icoSvg('chevron', 15) + '</span></button></div>' +
-    '<div class="card-hero" style="margin:22px 24px 0;border-radius:16px;padding:22px;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--acc);display:flex;flex-direction:column;gap:16px;">' +
+    '<div class="card-hero" style="margin:22px 24px 0;border-radius:16px;padding:22px;background:var(--panel);border:1px solid var(--line);display:flex;flex-direction:column;gap:16px;">' +
     '<div style="display:flex;justify-content:space-between;align-items:flex-start;"><div>' +
     '<div class="folio-kicker">DÉFI DU JOUR</div>' +
     '<div class="folio-num" style="font-size:44px;margin-top:8px;">5<span style="font-size:14px;font-family:\'Hanken Grotesk\',sans-serif;font-weight:500;letter-spacing:0;color:var(--ink2);"> questions sur</span></div>' +
@@ -2150,7 +2150,7 @@ function tplBuilder(v) {
 function tplExamPick(v) {
   var g = v.niveauGeneral;
   var o = v.examOfficiel;
-  var niveauBtn = '<button data-action="examGo" data-key="' + esc(g.key) + '" data-label="' + esc(g.label) + '" class="hv-a stagger" style="background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--info);border-radius:4px;padding:16px;display:flex;align-items:center;gap:14px;cursor:pointer;color:var(--ink);text-align:left;">' +
+  var niveauBtn = '<button data-action="examGo" data-key="' + esc(g.key) + '" data-label="' + esc(g.label) + '" class="hv-a stagger" style="background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;display:flex;align-items:center;gap:14px;cursor:pointer;color:var(--ink);text-align:left;">' +
     '<span class="pos-ico" style="background:rgba(61,169,252,.14);color:var(--info);flex-shrink:0;">' + icoSvg('bolt', 16) + '</span>' +
     '<span style="flex:1;"><span style="display:block;font:500 14px \'Hanken Grotesk\',sans-serif;">' + esc(g.label) + '</span><span style="display:block;font:400 11.5px \'Hanken Grotesk\',sans-serif;color:var(--ink2);margin-top:4px;">' + esc(g.sub) + '</span></span>' +
     '<span style="font:500 10px \'Hanken Grotesk\',sans-serif;color:var(--info);flex-shrink:0;">' + esc(g.best) + '</span></button>';

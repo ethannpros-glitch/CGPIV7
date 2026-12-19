@@ -148,9 +148,9 @@ input[type="number"]:disabled{opacity:.6}
 .opt-badge{flex-shrink:0;width:24px;height:24px;border-radius:7px;border:1.5px solid var(--line);display:flex;align-items:center;justify-content:center;font:700 12px 'Hanken Grotesk',sans-serif;color:var(--ink3)}
 .opt-badge.on{background:var(--acc);border-color:var(--acc);color:var(--on)}
 .opt-badge.off{background:var(--bad);border-color:var(--bad);color:#2a0b0b}
-.feedback-box{border-left:3px solid var(--acc);background:var(--panel);border-radius:0 12px 12px 0;padding:14px 16px}
-.feedback-box.bad{border-left-color:var(--bad)}
-.feedback-box.due{border-left-color:var(--due)}
+.feedback-box{border:1px solid var(--acc);background:rgba(0,224,143,.07);border-radius:12px;padding:14px 16px}
+.feedback-box.bad{border-color:var(--bad);background:rgba(255,107,107,.07)}
+.feedback-box.due{border-color:var(--due);background:rgba(242,169,0,.07)}
 .progress-thin{height:4px;border-radius:2px;background:var(--line);overflow:hidden}
 .progress-thin>span{display:block;height:4px;background:var(--acc)}
 .chip-delta{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:5px 10px 5px 8px;font:700 12px 'Hanken Grotesk',sans-serif}
