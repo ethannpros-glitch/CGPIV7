@@ -319,13 +319,14 @@ function sub2cat() {
 function qIsExpert(q, d) {
   d = d || '';
   if (/(_expert|_appro|_reseau|pointilleux|_v8|holding|150bter|dutreuil|lombard|struct_|lecture_contrat|^mc_|mccorp|lux_|^ing_|^soc_|mat_regimes|scpi_)/.test(d)) return true;
-  if (['spot', 'scenario', 'doc', 'open'].indexOf(q.type) >= 0) return true;
+  if (['spot', 'scenario', 'doc', 'open', 'multi'].indexOf(q.type) >= 0) return true;
   return false;
 }
 var BUILD_TYPES = [
   ['qcm', 'QCM'], ['vf', 'Vrai / Faux'], ['calc', 'Calcul'], ['spot', 'Repère l’erreur'],
   ['order', 'Priorisation'], ['scenario', 'Scénario'], ['doc', 'Lecture de document'],
-  ['open', 'Question ouverte'], ['texte', 'Texte libre'], ['memviz', 'Mémoire visuelle']
+  ['open', 'Question ouverte'], ['texte', 'Texte libre'], ['memviz', 'Mémoire visuelle'],
+  ['multi', 'Cas client']
 ];
 function buildPass(q, d) {
   if (state.buildTypes.indexOf(q.type) < 0) return false;
@@ -484,7 +485,7 @@ function startList(keys, meta) {
   state.navStack.push(navSnapshot());
   state.navDir = 'fwd';
   state.quiz = { items: items, meta: meta };
-  state.qi = 0; state.ans = null; state.pick = null;
+  state.qi = 0; state.ans = null; state.pick = null; state.multiSel = [];
   state.calc = ''; state.texte = ''; state.revealed = false; state.results = [];
   state.orderKey = null; state.orderCur = null;
   state.newStreakMilestone = null;
@@ -812,6 +813,23 @@ function grade(ok, after) {
 
 function answerQcm(i) { var it = cur(); if (!it) return; state.pick = i; grade(i === it.q.correct); }
 function answerVf(i) { var it = cur(); if (!it) return; state.pick = i; grade(i === it.q.correct); }
+function toggleMulti(i) {
+  var it = cur(); if (!it || it.q.type !== 'multi') return;
+  if (state.ans) return;
+  state.multiSel = state.multiSel || [];
+  var pos = state.multiSel.indexOf(i);
+  if (pos >= 0) state.multiSel.splice(pos, 1); else state.multiSel.push(i);
+  render();
+}
+function validateMulti() {
+  var it = cur(); if (!it) return;
+  var sel = (state.multiSel || []).slice().sort();
+  if (!sel.length) return;
+  var correctArr = (it.q.correct || []).slice().sort();
+  var ok = sel.length === correctArr.length && sel.every(function (vv, i) { return vv === correctArr[i]; });
+  state.pick = sel;
+  grade(ok);
+}
 function validateCalc() {
   var it = cur(); if (!it) return;
   var v = parseFloat((state.calc || '').replace(',', '.'));
@@ -860,7 +878,7 @@ function nextQ() {
     render();
     return;
   }
-  state.qi++; state.ans = null; state.pick = null; state.calc = ''; state.texte = ''; state.revealed = false;
+  state.qi++; state.ans = null; state.pick = null; state.multiSel = []; state.calc = ''; state.texte = ''; state.revealed = false;
   memvizReset();
   render();
 }
@@ -1107,6 +1125,9 @@ function computeVals() {
     if (it.type === 'vf') {
       pickTxt = it.pick === 0 ? 'Vrai' : (it.pick === 1 ? 'Faux' : '—');
       correctTxt = it.correct === 0 ? 'Vrai' : 'Faux';
+    } else if (it.type === 'multi') {
+      pickTxt = (it.pick && it.pick.length) ? it.pick.map(function (ii) { return it.options[ii]; }).join(' · ') : '—';
+      correctTxt = (it.correct || []).map(function (ii) { return it.options[ii]; }).join(' · ');
     } else if (it.options) {
       pickTxt = (it.pick != null && it.options[it.pick] != null) ? it.options[it.pick] : '—';
       correctTxt = it.options[it.correct] != null ? it.options[it.correct] : '';
@@ -1199,13 +1220,14 @@ function computeVals() {
     v.nextIn = e ? IV[e.b] : 1;
     var tl = {
       qcm: 'QCM', vf: 'VRAI / FAUX', calc: 'CALCUL', texte: 'RÉDACTION', memviz: 'MÉMORISATION',
-      scenario: 'SCÉNARIO', spot: 'REPÈRE L’ERREUR', doc: 'DOCUMENT', order: 'PRIORISATION', open: 'QUESTION OUVERTE'
+      scenario: 'SCÉNARIO', spot: 'REPÈRE L’ERREUR', doc: 'DOCUMENT', order: 'PRIORISATION', open: 'QUESTION OUVERTE',
+      multi: 'CAS CLIENT'
     };
     v.qTypeLabel = tl[q.type] || 'QUESTION';
     v.isQcm = q.type === 'qcm'; v.isVf = q.type === 'vf'; v.isCalc = q.type === 'calc';
     v.isTexte = q.type === 'texte'; v.isMemviz = q.type === 'memviz';
     v.isScenario = q.type === 'scenario'; v.isSpot = q.type === 'spot'; v.isDoc = q.type === 'doc'; v.isOrder = q.type === 'order';
-    v.isOpen = q.type === 'open';
+    v.isOpen = q.type === 'open'; v.isMulti = q.type === 'multi';
     v.hasOptions = v.isQcm || v.isScenario || v.isSpot || v.isDoc;
     v.qContexte = q.contexte || ''; v.qDoc = q.doc || '';
     var examMode = examMode0;
@@ -1247,6 +1269,23 @@ function computeVals() {
       v.orderCorrectList = done ? q.items : [];
     }
 
+    if (q.type === 'multi') {
+      var mSel = st.multiSel || [];
+      var mCorrect = q.correct || [];
+      v.multiOptions = (q.options || []).map(function (txt, i) {
+        var inSel = mSel.indexOf(i) !== -1, inCorrect = mCorrect.indexOf(i) !== -1;
+        return {
+          i: i, text: txt,
+          done: done,
+          checked: !done && inSel,
+          good: done && inSel && inCorrect,
+          bad: done && inSel && !inCorrect,
+          missed: done && !inSel && inCorrect
+        };
+      });
+      v.multiCanValidate = !done && mSel.length > 0;
+    }
+
     if (q.type === 'memviz') {
       var mvHoles = parseHoles(q.svg);
       v.memvizNextTime = Math.max(8, mvHoles.length * 4 + 4);
@@ -1264,11 +1303,11 @@ function computeVals() {
       v.memvizPhase = ''; v.memvizFullSvg = ''; v.memvizBlankSvg = ''; v.memvizInputs = []; v.memvizResult = null;
     }
 
-    v.showValidate = !done && (q.type === 'calc' || q.type === 'texte' || q.type === 'open' || q.type === 'order' || (q.type === 'memviz' && st.memvizPhase === 'recall'));
-    v.validateLabel = q.type === 'memviz' ? 'Valider mes réponses' : (q.type === 'order' ? 'Valider l’ordre' : 'Valider');
+    v.showValidate = !done && (q.type === 'calc' || q.type === 'texte' || q.type === 'open' || q.type === 'order' || q.type === 'multi' || (q.type === 'memviz' && st.memvizPhase === 'recall'));
+    v.validateLabel = q.type === 'memviz' ? 'Valider mes réponses' : (q.type === 'order' ? 'Valider l’ordre' : (q.type === 'multi' ? 'Valider ma sélection' : 'Valider'));
     v.showNext = done;
     v.nextLabel = st.qi + 1 >= st.quiz.items.length ? (examMode ? 'Voir le résultat' : 'Terminer') : 'Suivante';
-    v.showHint = !done && (v.hasOptions || q.type === 'vf');
+    v.showHint = !done && (v.hasOptions || q.type === 'vf' || (q.type === 'multi' && !(st.multiSel || []).length));
   }
 
   var res = st.results, n = res.length || 1, okN = res.filter(function (r) { return r.ok; }).length;
@@ -1549,6 +1588,16 @@ function tplOption(o) {
   if (o.bad) out += '<div class="shake opt-row bad">' + badge('off', icoSvg('cross', 13, '#2a0b0b')) + '<span style="padding-top:1px;">' + esc(o.text) + '</span></div>';
   if (o.mute) out += '<div class="stagger opt-row mute" style="animation-delay:' + delay + ';">' + badge('') + '<span style="padding-top:1px;">' + esc(o.text) + '</span></div>';
   if (o.sel) out += '<div class="shake opt-row sel">' + badge('') + '<span style="padding-top:1px;">' + esc(o.text) + '</span></div>';
+  return out;
+}
+function tplMultiOption(o) {
+  var out = '', delay = (o.i * 0.05).toFixed(2) + 's';
+  var badge = function (cls, glyph) { return '<span class="opt-badge ' + cls + '">' + (glyph || '') + '</span>'; };
+  if (!o.done) out += '<button data-action="toggleMulti" data-i="' + o.i + '" class="hv-b stagger opt-row' + (o.checked ? ' sel' : '') + '" style="animation-delay:' + delay + ';">' + badge(o.checked ? 'on' : '', o.checked ? icoSvg('check', 13, 'var(--on)') : '') + '<span style="padding-top:1px;">' + esc(o.text) + '</span></button>';
+  else if (o.good) out += '<div class="stagger opt-row good" style="animation-delay:' + delay + ';animation:kfPop .3s ease both;">' + badge('on', icoSvg('check', 13, 'var(--on)')) + '<span style="padding-top:1px;">' + esc(o.text) + '</span></div>';
+  else if (o.bad) out += '<div class="shake opt-row bad">' + badge('off', icoSvg('cross', 13, '#2a0b0b')) + '<span style="padding-top:1px;">' + esc(o.text) + '</span></div>';
+  else if (o.missed) out += '<div class="opt-row missed">' + badge('', '!') + '<span style="padding-top:1px;">' + esc(o.text) + ' <i style="font-style:normal;font-size:10.5px;color:var(--ink3);">— à cocher</i></span></div>';
+  else out += '<div class="stagger opt-row mute" style="animation-delay:' + delay + ';">' + badge('') + '<span style="padding-top:1px;">' + esc(o.text) + '</span></div>';
   return out;
 }
 function tplVf(b) {
@@ -2054,6 +2103,7 @@ function tplQuiz(v) {
   if (v.isSpot) mid += '<div style="margin-top:14px;font:400 12px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--due);">Une seule affirmation est fausse. Repère-la.</div>';
   if (v.isDoc) mid += '<div style="margin-top:16px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px;font:400 12px/1.7 \'Hanken Grotesk\',sans-serif;color:var(--ink2);white-space:pre-line;">' + esc(v.qDoc) + '</div>';
   if (v.hasOptions) mid += '<div style="display:flex;flex-direction:column;gap:9px;margin-top:24px;">' + v.options.map(tplOption).join('') + '</div>';
+  if (v.isMulti) mid += '<div style="margin-top:14px;font:400 12px/1.5 \'Hanken Grotesk\',sans-serif;color:var(--ink3);">Plusieurs réponses sont possibles : cochez toutes les actions pertinentes.</div><div style="display:flex;flex-direction:column;gap:9px;margin-top:12px;">' + v.multiOptions.map(tplMultiOption).join('') + '</div>';
   if (v.isVf) mid += '<div style="display:flex;gap:12px;margin-top:24px;">' + v.vfBtns.map(tplVf).join('') + '</div>';
   if (v.isCalc) mid += tplCalc(v);
   if (v.isTexte || v.isOpen) mid += tplTexte(v);
@@ -2080,9 +2130,12 @@ function tplQuiz(v) {
   mid += '<div style="height:20px;"></div>';
 
   var footer = '<div style="padding:12px 24px 36px;border-top:1px solid var(--rule);background:var(--bg);">';
-  if (v.showValidate) footer += '<button data-action="validate" class="btn-cta" style="width:100%;">' + esc(v.validateLabel) + '</button>';
+  if (v.showValidate) {
+    var vDisabled = v.isMulti && !v.multiCanValidate;
+    footer += '<button data-action="validate" class="btn-cta" style="width:100%;' + (vDisabled ? 'opacity:.35;pointer-events:none;' : '') + '"' + (vDisabled ? ' disabled' : '') + '>' + esc(v.validateLabel) + '</button>';
+  }
   if (v.showNext) footer += '<button data-action="next" class="btn-cta" style="width:100%;">' + esc(v.nextLabel) + '</button>';
-  if (v.showHint) footer += '<div style="text-align:center;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink3);padding:4px 0;">Touchez une réponse.</div>';
+  if (v.showHint) footer += '<div style="text-align:center;font:400 11px \'Hanken Grotesk\',sans-serif;color:var(--ink3);padding:4px 0;">' + (v.isMulti ? 'Cochez toutes les actions pertinentes.' : 'Touchez une réponse.') + '</div>';
   footer += '</div>';
 
   return '<div style="flex:1;display:flex;flex-direction:column;min-height:0;background:var(--bg-hi);">' +
@@ -4250,6 +4303,7 @@ function onAppClick(e) {
     case 'memvizSkipToRecall': memvizEnterRecall(); break;
     case 'answerQcm': answerQcm(+d.i); break;
     case 'answerVf': answerVf(+d.i); break;
+    case 'toggleMulti': toggleMulti(+d.i); break;
     case 'calcKey':
       if (d.k === '⌫') state.calc = state.calc.slice(0, -1);
       else if (d.k === '−') state.calc = state.calc.charAt(0) === '-' ? state.calc.slice(1) : '-' + state.calc;
@@ -4266,6 +4320,7 @@ function onAppClick(e) {
         var ok = !!(state.orderCur && state.orderCur.every(function (v, i) { return v === i; }));
         grade(ok);
       }
+      else if (it.q.type === 'multi') { validateMulti(); }
       break;
     }
     case 'orderUp': {
